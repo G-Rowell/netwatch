@@ -779,7 +779,7 @@ def svg_line_chart(series, t0, t1, ylabel, height=240, bars=None, ymax=None):
                     o.append(f'<circle cx="{x(t):.1f}" cy="{y(min(v, top)):.1f}" r="2.6" fill="{color}">'
                              f'<title>{fmt_ts(t)}: {v:.1f}</title></circle>')
     o.append("</svg>")
-    leg = "".join(f'<span><i style="background:{c}"></i>{html.escape(n)}</span>' for n, c, _, _ in series)
+    leg = " ".join(f'<span><i style="background:{c}"></i>{html.escape(n)}</span>' for n, c, _, _ in series)
     return f'<div class="legend">{leg}</div>' + "".join(o)
 
 
@@ -949,7 +949,7 @@ Failures on <b>this PC's normal lookup</b> only affect this monitoring PC (e.g. 
 </div>""" if has_dns else ""
 
     gen = dt.datetime.now().strftime("%A %d %B %Y, %H:%M")
-    legend = "".join(f'<span><i style="background:{COL[k]}"></i>{html.escape(lbl)}</span>'
+    legend = " ".join(f'<span><i style="background:{COL[k]}"></i>{html.escape(lbl)}</span>'
                      for k, lbl in [("up", "Working")] + list(KIND_LABEL.items()) +
                      [("none", "Not monitored (PC off / asleep)")])
     page = f"""<!doctype html><html><head><meta charset="utf-8">
@@ -962,9 +962,9 @@ h1{{font-size:24px;margin:0}} h2{{font-size:17px;margin:28px 0 6px}} .sub{{color
 .card .k{{color:#666;font-size:13px}} .card .v{{font-size:24px;font-weight:650;margin:2px 0}} .card .s{{color:#888;font-size:12px}}
 .panel{{background:#fff;border:1px solid #e3e3e3;border-radius:10px;padding:12px 14px}}
 .chart{{width:100%;height:auto;display:block}} .ax{{font-size:11px;fill:{COL['text']}}}
-.legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{margin-right:14px;white-space:nowrap}}
+.legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{display:inline-block;margin:0 14px 3px 0}}
 .legend i,.dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
-table{{border-collapse:collapse;width:100%;font-size:13.5px}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
+table{{border-collapse:collapse;width:100%;font-size:13.5px}} .panel{{overflow-x:auto}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
 th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
 .scroll{{max-height:420px;overflow:auto}} .note{{color:#666;font-size:13px}}
 </style></head><body>
