@@ -53,10 +53,23 @@ DEFAULTS = {
     "report_days": "7",
     "quick_check_minutes": "5",
     "quick_check_url": "https://speed.cloudflare.com/__down?bytes=5000000",
+    "triggered_tests": "true",
+    "trigger_min_gap_minutes": "30",
+    "trigger_max_per_day": "8",
+    "trigger_slow_percent": "40",
+    "trigger_loss_percent": "5",
 }
 
 STOP = threading.Event()
 SPEEDTEST_RUNNING = threading.Event()  # quick checks pause while a full test loads the line
+SPEED_NOW = threading.Event()          # set by the watcher to ask for an extra full test
+TRIGGER = {"reason": None}             # why the extra test was asked for
+LAST_TEST_END = [0.0]                  # when the last full test finished (its load skews pings)
+WATCH_TICK = 60          # seconds between trigger checks
+RECENT_WINDOW = 120      # seconds of recent pings looked at for ping/loss triggers
+SETTLE_AFTER_TEST = 180  # ignore triggers this long after a full test (its own load)
+SPEED_START_DELAY = 60   # first speed test this long after starting
+WATCH_START_DELAY = 90   # first quick check this long after starting
 
 # Connection problems (counted as "internet not usable" for the house)
 CONN_KINDS = ("internet", "router")
@@ -108,6 +121,11 @@ class Config:
         self.report_days = c.getfloat("report_days")
         self.quick_every = max(0.0, c.getfloat("quick_check_minutes")) * 60
         self.quick_url = c.get("quick_check_url").strip()
+        self.triggers = c.getboolean("triggered_tests")
+        self.trigger_gap = max(5.0, c.getfloat("trigger_min_gap_minutes")) * 60
+        self.trigger_max = max(0, c.getint("trigger_max_per_day"))
+        self.trigger_slow_pct = c.getfloat("trigger_slow_percent")
+        self.trigger_loss_pct = c.getfloat("trigger_loss_percent")
         os.makedirs(self.data_dir, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "netwatch.sqlite")
 
@@ -144,6 +162,9 @@ def connect(cfg):
                        "from this connection' WHERE ok=0 AND (error LIKE '%Limit reached%' "
                        "OR error LIKE '%Too many requests%' OR error LIKE '%HTTP 429%')")
             db.commit()
+            if "trigger" not in [r[1] for r in db.execute("PRAGMA table_info(speedtests)")]:
+                db.execute("ALTER TABLE speedtests ADD COLUMN trigger TEXT")
+                db.commit()
             cols = [r[1] for r in db.execute("PRAGMA table_info(rounds)")]
             if "dns_status" not in cols:  # upgrade databases from older versions
                 db.execute("ALTER TABLE rounds ADD COLUMN dns_status TEXT")
@@ -588,57 +609,103 @@ def run_cloudflare(cfg):
                 loss_pct=None, server="Cloudflare (nearest)", isp=None)
 
 
-def run_speedtest(cfg, db):
+def run_speedtest(cfg, db, why="manual"):
     method = pick_method(cfg)
     fn = {"ookla": run_ookla, "speedtest-cli": run_speedtest_cli, "cloudflare": run_cloudflare}[method]
     ts = time.time()
     SPEEDTEST_RUNNING.set()
     try:
         r = fn(cfg)
-        db.execute("INSERT INTO speedtests VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        db.execute("INSERT INTO speedtests (ts, method, ok, down_mbps, up_mbps, ping_ms, jitter_ms, "
+                   "loss_pct, server, isp, error, trigger) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                    (ts, method, 1, r["down_mbps"], r["up_mbps"], r["ping_ms"], r["jitter_ms"],
-                    r["loss_pct"], r["server"], r["isp"], None))
-        log(f"Speed test ({method}): {r['down_mbps']:.1f} down / {r['up_mbps']:.1f} up Mbps, "
+                    r["loss_pct"], r["server"], r["isp"], None, why))
+        log(f"Speed test ({method}, {why}): {r['down_mbps']:.1f} down / {r['up_mbps']:.1f} up Mbps, "
             f"ping {r['ping_ms']:.0f} ms")
         res = (True, r, method)
     except RateLimited as e:
         err = f"Skipped - {e}. Pausing speed tests for a while."
-        db.execute("INSERT INTO speedtests (ts, method, ok, error) VALUES (?,?,-1,?)",
-                   (ts, method, err))
+        db.execute("INSERT INTO speedtests (ts, method, ok, error, trigger) VALUES (?,?,-1,?,?)",
+                   (ts, method, err, why))
         log(f"Speed test SKIPPED ({method}): {e}")
         res = (None, err, method)
     except Exception as e:
         err = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:400]
-        db.execute("INSERT INTO speedtests (ts, method, ok, error) VALUES (?,?,0,?)",
-                   (ts, method, err))
+        db.execute("INSERT INTO speedtests (ts, method, ok, error, trigger) VALUES (?,?,0,?,?)",
+                   (ts, method, err, why))
         log(f"Speed test FAILED ({method}): {err}")
         res = (False, err, method)
     finally:
         SPEEDTEST_RUNNING.clear()
+        LAST_TEST_END[0] = time.time()
     db.commit()
     return res
+
+
+def wait_for_trigger(timeout):
+    """Wait up to `timeout` seconds. Returns the reason if an extra test was asked for."""
+    end = time.time() + timeout
+    while not STOP.is_set():
+        left = end - time.time()
+        if left <= 0:
+            return None
+        if SPEED_NOW.wait(min(left, 5.0)):
+            SPEED_NOW.clear()
+            return TRIGGER["reason"]
+    return None
 
 
 def speed_loop(cfg):
     if cfg.speed_every <= 0:
         return
     db = connect(cfg)
-    STOP.wait(60)  # let the ping loop settle first
+    STOP.wait(SPEED_START_DELAY)  # let the ping loop settle first
     backoff = 0.0
+    paused_until = 0.0      # rate-limit back-off: no tests at all before this
+    next_sched = time.time()
+    extra = []              # times of extra (triggered) tests in the last 24 h
+    last_test = 0.0
+    last_refusal_log = 0.0
     while not STOP.is_set():
-        start = time.time()
-        ok = run_speedtest(cfg, db)[0]
+        now = time.time()
+        if now < next_sched:
+            reason = wait_for_trigger(next_sched - now)
+            if reason is None:
+                continue                      # timed out (scheduled test due) or stopping
+            now = time.time()
+            extra = [t for t in extra if now - t < 86400]
+            why_not = ("rate-limit back-off" if now < paused_until else
+                       f"last test only {fmt_dur(now - last_test)} ago" if now - last_test < cfg.trigger_gap else
+                       f"already {len(extra)} extra tests today" if len(extra) >= cfg.trigger_max else None)
+            if why_not:
+                if now - last_refusal_log > 600:  # don't repeat this every minute
+                    log(f"Extra speed test wanted ({reason}) but not run: {why_not}")
+                    last_refusal_log = now
+                continue
+            extra.append(now)
+            log(f"Running an extra speed test: {reason}")
+        else:
+            reason = "hourly" if abs(cfg.speed_every - 3600) < 1 else "scheduled"
+            if now < paused_until:
+                next_sched = paused_until
+                continue
+            next_sched = now + cfg.speed_every
+        ok = run_speedtest(cfg, db, reason)[0]
+        last_test = time.time()
+        SPEED_NOW.clear()  # ignore anything flagged while our own test was loading the line
         if ok is None:  # rate-limited: wait 2h, then 4h, 8h ... (max 12h) before trying again
             backoff = min(12 * 3600, backoff * 2 if backoff else 2 * 3600)
-            log(f"Next speed test in {fmt_dur(max(backoff, cfg.speed_every))} (rate limit back-off)")
+            paused_until = last_test + backoff
+            next_sched = max(next_sched, paused_until)
+            log(f"Next speed test in {fmt_dur(next_sched - last_test)} (rate limit back-off)")
         elif ok:
             backoff = 0.0
+        # don't run a scheduled test straight after an extra one
+        next_sched = max(next_sched, last_test + min(cfg.speed_every, 15 * 60))
         try:
             build_report(cfg, cfg.report_days, os.path.join(cfg.data_dir, "report.html"), quiet=True)
         except Exception as e:
             log(f"report refresh failed: {e}")
-        wait = max(cfg.speed_every, backoff) if ok is None else cfg.speed_every
-        STOP.wait(max(30.0, wait - (time.time() - start)))
 
 
 # --------------------------------------------------------------------------- quick checks
@@ -698,22 +765,89 @@ def run_quick_check(cfg, db):
     return res
 
 
-def quick_loop(cfg):
-    if cfg.quick_every <= 0 or not cfg.quick_url:
+def request_speedtest(reason):
+    TRIGGER["reason"] = reason
+    SPEED_NOW.set()
+
+
+class Baselines:
+    """What 'normal' looks like over the last 24 h (refreshed every 15 min)."""
+    def __init__(self):
+        self.at, self.ping, self.quick = 0.0, None, None
+
+    def refresh(self, db, now):
+        if now - self.at < 900:
+            return
+        self.at = now
+        r = [x[0] for x in db.execute(
+            "SELECT rtt_ms FROM pings WHERE role='internet' AND ok=1 AND rtt_ms IS NOT NULL "
+            "AND ts BETWEEN ? AND ?", (now - 86400, now - 900))]
+        self.ping = statistics.median(r) if len(r) >= 500 else None
+        q = [x[0] for x in db.execute(
+            "SELECT mbps FROM quick_checks WHERE ok=1 AND ts BETWEEN ? AND ?", (now - 86400, now - 60))]
+        self.quick = statistics.median(q) if len(q) >= 12 else None
+
+
+def check_triggers(cfg, db, base, now, quick_mbps=None):
+    """Return a reason for an extra speed test, or None."""
+    if SPEEDTEST_RUNNING.is_set() or now - LAST_TEST_END[0] < SETTLE_AFTER_TEST:
+        return None  # our own test is (or just was) loading the line
+    if quick_mbps is not None and base.quick and quick_mbps < base.quick * cfg.trigger_slow_pct / 100:
+        return f"quick check slow: {quick_mbps:.0f} Mbps (usually {base.quick:.0f})"
+    # last 2 minutes of the 5-second checks - only while the connection itself is up
+    # need most of the window's checks to have happened (scales with ping_interval_seconds)
+    need = max(3, int(0.6 * RECENT_WINDOW / cfg.ping_interval))
+    rounds = db.execute("SELECT status FROM rounds WHERE ts > ?", (now - RECENT_WINDOW,)).fetchall()
+    if len(rounds) < need or any(r[0] != "up" for r in rounds):
+        return None  # dropouts are logged separately; a speed test now would just fail
+    pings = db.execute("SELECT ok, rtt_ms FROM pings WHERE role='internet' AND ts > ?",
+                       (now - RECENT_WINDOW,)).fetchall()
+    if len(pings) < need * max(1, len(cfg.targets)) // 2:
+        return None
+    lost = sum(1 for ok, _ in pings if not ok)
+    if lost >= 3 and 100 * lost / len(pings) >= cfg.trigger_loss_pct:
+        return f"packet loss: {100 * lost / len(pings):.0f}% over {fmt_dur(RECENT_WINDOW)}"
+    rtts = [r for ok, r in pings if ok and r is not None]
+    if base.ping and len(rtts) >= need:
+        med = statistics.median(rtts)
+        if med > max(base.ping * 2, base.ping + 30):
+            return f"high ping: {med:.0f} ms (usually {base.ping:.0f})"
+    return None
+
+
+def watch_loop(cfg):
+    """Once a minute: run the quick check when due, and look for signs worth a full speed test."""
+    if (cfg.quick_every <= 0 or not cfg.quick_url) and not cfg.triggers:
         return
     db = connect(cfg)
-    STOP.wait(90)  # start a little after the first speed test
-    pause_until = 0.0
+    base = Baselines()
+    STOP.wait(WATCH_START_DELAY)  # start a little after the first speed test
+    pause_until, next_quick = 0.0, time.time()
     while not STOP.is_set():
         start = time.time()
-        if start >= pause_until and not SPEEDTEST_RUNNING.is_set():
-            status, _ = run_quick_check(cfg, db)
-            if status == -1:
-                pause_until = time.time() + 3600
-        STOP.wait(max(5.0, cfg.quick_every - (time.time() - start)))
+        quick_mbps = None
+        if cfg.quick_every > 0 and cfg.quick_url and start >= next_quick:
+            next_quick = start + cfg.quick_every
+            if start >= pause_until and not SPEEDTEST_RUNNING.is_set():
+                status, quick_mbps = run_quick_check(cfg, db)
+                if status == -1:
+                    pause_until = time.time() + 3600
+        if cfg.triggers and cfg.speed_every > 0:
+            try:
+                base.refresh(db, start)
+                reason = check_triggers(cfg, db, base, time.time(), quick_mbps)
+                if reason:
+                    request_speedtest(reason)
+            except Exception as e:  # noqa - never let the watcher die
+                log(f"trigger check failed: {e}")
+        STOP.wait(max(min(5.0, WATCH_TICK), WATCH_TICK - (time.time() - start)))
 
 
 # --------------------------------------------------------------------------- helpers
+
+def is_extra(why):
+    return bool(why) and why not in ("hourly", "scheduled", "manual")
+
 
 def fmt_dur(sec):
     sec = int(round(sec or 0))
@@ -759,7 +893,7 @@ def summarize(db, t0, t1):
         "WHERE start_ts<? AND COALESCE(end_ts, ?)>=? ORDER BY start_ts",
         (now, t1, now, t0)).fetchall()
     sts = db.execute("SELECT ts, method, ok, down_mbps, up_mbps, ping_ms, jitter_ms, loss_pct, "
-                     "server, isp, error FROM speedtests WHERE ts>=? AND ts<? ORDER BY ts",
+                     "server, isp, error, trigger FROM speedtests WHERE ts>=? AND ts<? ORDER BY ts",
                      (t0, t1)).fetchall()
     okst = [s for s in sts if s[2] == 1]
     quick = db.execute("SELECT ts, ok, mbps FROM quick_checks WHERE ts>=? AND ts<? ORDER BY ts",
@@ -829,6 +963,12 @@ def cmd_status(cfg):
         if q:
             print(f"  quick checks (5 MB every {cfg.quick_every / 60:g} min): {len(q)} ok, "
                   f"median {statistics.median(q):.0f} Mbps, lowest {min(q):.0f} Mbps")
+    extra = [t for t in s["speedtests"] if is_extra(t[11])] if s else []
+    if extra:
+        print("\nRecent extra speed tests:")
+        for t in extra[-5:]:
+            res = f"{t[3]:.0f}/{t[4]:.0f} Mbps" if t[2] == 1 else "failed/skipped"
+            print(f"  {fmt_ts(t[0])}  {res:>14}  {t[11]}")
     if s and s["outages"]:
         print("\nRecent problems:")
         for st, e, k in s["outages"][-10:]:
@@ -839,7 +979,7 @@ def cmd_status(cfg):
 
 COL = {"up": "#2e9e5b", "internet": "#d64545", "router": "#e8902a", "none": "#e4e4e4",
        "dns_home": "#8e44ad", "dns_all": "#4a235a", "dns_local": "#9fb3c8",
-       "down": "#2f6fd6", "upload": "#8a4fd1", "quick": "#9aa5b1", "grid": "#e9e9e9", "text": "#444"}
+       "down": "#2f6fd6", "upload": "#8a4fd1", "quick": "#9aa5b1", "extra": "#e8902a", "grid": "#e9e9e9", "text": "#444"}
 PATH_COL = {"home": "#8e44ad", "public": "#2f6fd6", "system": "#7a7a7a"}
 
 
@@ -890,7 +1030,7 @@ def svg_line_chart(series, t0, t1, ylabel, height=240, bars=None, ymax=None):
                 continue
             path.append(f"{pen}{x(t):.1f},{y(min(v, top)):.1f}")
             pen = "L"
-        if path:
+        if path and dots != "only":
             o.append(f'<path d="{" ".join(path)}" fill="none" stroke="{color}" stroke-width="1.6"/>')
         if dots:
             for t, v in pts:
@@ -1015,6 +1155,10 @@ def build_report(cfg, days, out_path, quiet=False):
     ]
     if quick_pts:
         speed_series.append(("Quick check Mbps (small download)", COL["quick"], quick_pts, False))
+    extra_tests = [t for t in okst if is_extra(t[11])]
+    if extra_tests:
+        speed_series.append(("Extra test (something looked wrong)", COL["extra"],
+                             [(t[0], t[3]) for t in extra_tests], "only"))
     qv = [x[2] for x in s["quick"] if x[1] == 1]
     fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if t[2] == 0]
 
@@ -1038,7 +1182,8 @@ def build_report(cfg, days, out_path, quiet=False):
         ("Total time unusable", fmt_dur(s["down"]), f"longest {fmt_dur(longest)}"),
         ("Packet loss", f"{loss_pct:.2f}%", f"{s['ping_lost']:,} of {s['ping_total']:,} pings"),
         ("Download", f"{statistics.mean(dl):.0f} Mbps" if dl else "–",
-         f"min {min(dl):.0f} · max {max(dl):.0f}" if dl else "no tests yet"),
+         (f"min {min(dl):.0f} · max {max(dl):.0f}" if dl else "no tests yet")
+         + (f" · {len(extra_tests)} extra tests" if extra_tests else "")),
         ("Upload", f"{statistics.mean(ul):.0f} Mbps" if ul else "–",
          f"min {min(ul):.0f} · max {max(ul):.0f}" if ul else ""),
     ]
@@ -1053,7 +1198,8 @@ def build_report(cfg, days, out_path, quiet=False):
         f"<td><span class='tag' style='background:{COL[k]}'>{html.escape(KIND_LABEL[k])}</span></td></tr>"
         for st, e, k in reversed(s["outages"])) or "<tr><td colspan=4>Nothing recorded 🎉</td></tr>"
     st_rows = "".join(
-        f"<tr><td>{fmt_ts(t[0])}</td>"
+        f"<tr><td>{fmt_ts(t[0])}<div class='why{' extra' if is_extra(t[11]) else ''}'>"
+        f"{html.escape(t[11] or '')}</div></td>"
         + (f"<td>{t[3]:.1f}</td><td>{t[4]:.1f}</td><td>{(t[5] or 0):.0f}</td>"
            f"<td>{html.escape(t[8] or '')}</td>" if t[2] == 1
            else f"<td colspan=4 class='skip'>{html.escape(t[10] or '')}</td>" if t[2] == -1
@@ -1096,7 +1242,8 @@ h1{{font-size:24px;margin:0}} h2{{font-size:17px;margin:28px 0 6px}} .sub{{color
 .legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{display:inline-block;margin:0 14px 3px 0}}
 .legend i,.dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
 table{{border-collapse:collapse;width:100%;font-size:13.5px}} .panel{{overflow-x:auto}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
-th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .skip{{color:#888;font-style:italic}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
+th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .skip{{color:#888;font-style:italic}}
+.why{{color:#888;font-size:12px}} .why.extra{{color:#c06d0c;font-weight:600}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
 .scroll{{max-height:420px;overflow:auto}} .note{{color:#666;font-size:13px}}
 </style></head><body>
 <h1>Internet connection report</h1>
@@ -1110,7 +1257,8 @@ th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .sk
 {dns_section}
 <h2>Speed tests</h2>
 <div class="panel">{svg_line_chart(speed_series, t0, t1, "Mbps", bars=fail_bars)}
-<p class="note">Dots = full speed tests. Grey line = quick checks (a small download every
+<p class="note">Dots = full speed tests; orange dots = extra tests run because a quick check was slow,
+ping jumped or packets were being lost (the reason is shown in the log below). Grey line = quick checks (a small download every
 {cfg.quick_every / 60:g} min) – these read lower than full tests on fast lines, so watch for dips rather
 than the exact number. Red bars = speed test failed (the reason is in the speed test log below).</p></div>
 
@@ -1138,7 +1286,7 @@ than the exact number. Red bars = speed test failed (the reason is in the speed 
     with open(os.path.join(d, "speedtests.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["time", "method", "ok", "download_mbps", "upload_mbps", "ping_ms", "jitter_ms",
-                    "packet_loss_pct", "server", "isp", "error"])
+                    "packet_loss_pct", "server", "isp", "error", "why"])
         for t in s["speedtests"]:
             w.writerow([fmt_ts(t[0], "%Y-%m-%d %H:%M:%S"), t[1], t[2]]
                        + [round(v, 2) if isinstance(v, float) else v for v in t[3:]])
@@ -1164,7 +1312,7 @@ def main():
         build_report(cfg, a.days or cfg.report_days, out)
     elif a.command == "speedtest":
         print(f"Running speed test using: {pick_method(cfg)} ...")
-        run_speedtest(cfg, connect(cfg))
+        run_speedtest(cfg, connect(cfg), "manual")
     elif a.command == "run":
         for sig in (signal.SIGTERM, signal.SIGINT):
             signal.signal(sig, lambda *_: STOP.set())
@@ -1177,7 +1325,7 @@ def main():
         connect(cfg).close()  # create the database once, before the threads start
         th = threading.Thread(target=speed_loop, args=(cfg,), daemon=True)
         th.start()
-        threading.Thread(target=quick_loop, args=(cfg,), daemon=True).start()
+        threading.Thread(target=watch_loop, args=(cfg,), daemon=True).start()
         ping_loop(cfg)
         log("netwatch stopped.")
 
