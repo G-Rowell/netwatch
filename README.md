@@ -5,7 +5,8 @@ netwatch runs in the background on a Linux PC that's plugged into the router by 
 1. **Dropout detection, every 5 seconds.** It pings the router *and* three public servers (Cloudflare, Google, Quad9). That tells you two things:
    - **when** the internet dropped and for how long, to the second
    - **where** the fault was: *router/modem not answering* (home side) vs *router fine but no internet* (ISP / line side)
-2. **Speed tests, every 30 minutes.** It records download, upload and ping, and it also records failed tests.
+2. **DNS checks, every 5 seconds.** DNS is how devices turn names like google.com into addresses. When it fails, websites and apps stop loading even though the connection is fine, so to the family it looks exactly like a dropout. netwatch looks up a name three ways (the house's own DNS, public DNS, and this PC's normal lookup) to pinpoint which one is failing.
+3. **Speed tests, every 30 minutes.** It records download, upload and ping, and it also records failed tests.
 
 It builds a single-page **report** (`data/report.html`) with a day-by-day dropout timeline, speed and latency charts, and logs. It also writes **CSV files** you can send to the ISP.
 
@@ -49,6 +50,9 @@ sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.ta
 
 - **Red blocks (Internet down, router OK):** the PC could reach the modem/router, but nothing past it. That points to the ISP, the line, or the modem's connection to the ISP. This is the evidence to send the ISP.
 - **Orange blocks (Router/modem not answering):** the PC couldn't even reach the router. Look at the router (rebooting, overheating, firmware), the Ethernet cable/port, or this PC.
+- **Purple blocks (Home DNS failing):** the connection was up, but the house's DNS server (usually the router, sometimes the ISP's) stopped answering. Public DNS still worked. Websites would have failed to load. The usual fix is to set the router's DNS servers to `1.1.1.1` and `8.8.8.8`, or to replace an old router.
+- **Dark purple (DNS failing everywhere):** even public DNS failed while pings worked. That's rarer and usually points at the ISP.
+- **Light blue-grey (This PC's DNS only):** only this monitoring PC's own lookups failed (for example Tailscale's resolver). The family's devices weren't affected, so it isn't counted as downtime.
 - **Grey:** not monitored (PC off or asleep). It's *not* counted as downtime.
 - **Speed dips at the same time every evening** usually mean congestion (ISP or local area), not dropouts.
 - **Wired is clean but people still complain:** this PC is on Ethernet, so it doesn't see Wi-Fi problems. If the report shows no dropouts while people on Wi-Fi are losing connection, the problem is the Wi-Fi (router placement, interference, needs a mesh/extender) rather than the internet service.

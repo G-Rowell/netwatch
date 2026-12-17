@@ -18,11 +18,14 @@ import html
 import http.client
 import json
 import os
+import random
 import re
 import shutil
 import signal
+import socket
 import sqlite3
 import statistics
+import struct
 import subprocess
 import sys
 import threading
@@ -36,6 +39,11 @@ DEFAULTS = {
     "internet_targets": "1.1.1.1, 8.8.8.8, 9.9.9.9",
     "gateway": "auto",
     "outage_after_failed_rounds": "2",
+    "dns_check": "true",
+    "home_dns": "auto",
+    "public_dns": "1.1.1.1, 8.8.8.8",
+    "dns_names": "google.com, apple.com, microsoft.com, wikipedia.org, amazon.com, netflix.com, "
+                 "youtube.com, facebook.com, bing.com, cloudflare.com",
     "speedtest_interval_minutes": "30",
     "speedtest_method": "auto",
     "speedtest_server_id": "",
@@ -46,12 +54,30 @@ DEFAULTS = {
 
 STOP = threading.Event()
 
+# Connection problems (counted as "internet not usable" for the house)
+CONN_KINDS = ("internet", "router")
+# DNS problems. dns_local only affects this PC (e.g. Tailscale's resolver), not the family.
+DNS_KINDS = ("dns_home", "dns_all", "dns_local")
+HOUSE_DOWN = ("internet", "router", "dns_home", "dns_all")
+KIND_LABEL = {
+    "internet": "Internet down (ISP side)",
+    "router": "Router / LAN not answering",
+    "dns_home": "Home DNS failing (router/ISP DNS)",
+    "dns_all": "DNS failing everywhere",
+    "dns_local": "This PC's DNS only (not the house)",
+}
+TAILSCALE_DNS = ("100.100.100.100", "fd7a:115c:a1e0::53")
+
 
 def log(msg):
     print(f"{dt.datetime.now():%Y-%m-%d %H:%M:%S}  {msg}", flush=True)
 
 
 # --------------------------------------------------------------------------- config / db
+
+def _split(v):
+    return [t.strip() for t in v.split(",") if t.strip()]
+
 
 class Config:
     def __init__(self, path):
@@ -62,9 +88,13 @@ class Config:
         c = cp["netwatch"]
         self.ping_interval = max(1.0, c.getfloat("ping_interval_seconds"))
         self.ping_timeout = max(1.0, c.getfloat("ping_timeout_seconds"))
-        self.targets = [t.strip() for t in c.get("internet_targets").split(",") if t.strip()]
+        self.targets = _split(c.get("internet_targets"))
         self.gateway = c.get("gateway").strip()
         self.outage_rounds = max(1, c.getint("outage_after_failed_rounds"))
+        self.dns_check = c.getboolean("dns_check")
+        self.home_dns = c.get("home_dns").strip()
+        self.public_dns = _split(c.get("public_dns"))
+        self.dns_names = _split(c.get("dns_names")) or ["google.com"]
         self.speed_every = max(0.0, c.getfloat("speedtest_interval_minutes")) * 60
         self.speed_method = c.get("speedtest_method").strip().lower()
         self.speed_server = c.get("speedtest_server_id").strip()
@@ -83,6 +113,9 @@ CREATE TABLE IF NOT EXISTS rounds (
 CREATE INDEX IF NOT EXISTS rounds_ts ON rounds(ts);
 CREATE TABLE IF NOT EXISTS pings (ts REAL, target TEXT, role TEXT, ok INTEGER, rtt_ms REAL);
 CREATE INDEX IF NOT EXISTS pings_ts ON pings(ts);
+CREATE TABLE IF NOT EXISTS dns_checks (ts REAL, path TEXT, server TEXT, name TEXT, ok INTEGER,
+    ms REAL, error TEXT);
+CREATE INDEX IF NOT EXISTS dns_checks_ts ON dns_checks(ts);
 CREATE TABLE IF NOT EXISTS outages (id INTEGER PRIMARY KEY, start_ts REAL, end_ts REAL, kind TEXT);
 CREATE INDEX IF NOT EXISTS outages_ts ON outages(start_ts);
 CREATE TABLE IF NOT EXISTS speedtests (
@@ -98,6 +131,10 @@ def connect(cfg):
             db = sqlite3.connect(cfg.db_path, timeout=30)
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            cols = [r[1] for r in db.execute("PRAGMA table_info(rounds)")]
+            if "dns_status" not in cols:  # upgrade databases from older versions
+                db.execute("ALTER TABLE rounds ADD COLUMN dns_status TEXT")
+                db.commit()
             return db
         except sqlite3.OperationalError as e:
             if "locked" not in str(e) or attempt == 9:
@@ -131,6 +168,127 @@ def detect_gateway():
     return m.group(1) if m else None
 
 
+# --------------------------------------------------------------------------- DNS
+
+RCODES = {1: "FORMERR", 2: "SERVFAIL", 3: "NXDOMAIN", 4: "NOTIMP", 5: "REFUSED"}
+
+
+def dns_query(server, name, timeout=1.0, tries=2):
+    """Ask one DNS server directly for an A record. Returns (ok, ms, error)."""
+    err = "timeout"
+    q = b"".join(bytes([len(p)]) + p.encode() for p in name.strip(".").split(".")) + b"\0"
+    q += struct.pack(">HH", 1, 1)
+    fam = socket.AF_INET6 if ":" in server else socket.AF_INET
+    for _ in range(tries):
+        qid = random.randint(0, 65535)
+        pkt = struct.pack(">HHHHHH", qid, 0x0100, 1, 0, 0, 0) + q
+        s = socket.socket(fam, socket.SOCK_DGRAM)
+        s.settimeout(timeout)
+        try:
+            t = time.perf_counter()
+            s.sendto(pkt, (server, 53))
+            while True:
+                data, _ = s.recvfrom(4096)
+                if len(data) >= 12 and struct.unpack(">H", data[:2])[0] == qid:
+                    break
+            ms = (time.perf_counter() - t) * 1000
+            flags, answers = struct.unpack(">H", data[2:4])[0], struct.unpack(">H", data[6:8])[0]
+            rcode = flags & 0xF
+            if rcode == 0 and answers > 0:
+                return True, ms, None
+            return False, ms, RCODES.get(rcode, f"rcode {rcode}") if rcode else "empty answer"
+        except socket.timeout:
+            err = "timeout"
+        except OSError as e:
+            err = f"{type(e).__name__}: {e}"[:120]
+        finally:
+            s.close()
+    return False, None, err
+
+
+_SYS_DNS_POOL = cf.ThreadPoolExecutor(max_workers=4)
+
+
+def system_lookup(name, timeout=3.0):
+    """Look up a name the normal way (whatever this PC is set to use). (ok, ms, error)"""
+    def go():
+        t = time.perf_counter()
+        socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
+        return (time.perf_counter() - t) * 1000
+    fut = _SYS_DNS_POOL.submit(go)
+    try:
+        return True, fut.result(timeout=timeout), None
+    except cf.TimeoutError:
+        return False, None, "timeout"
+    except socket.gaierror as e:
+        return False, None, f"{e.strerror or e}"[:120]
+    except Exception as e:  # noqa
+        return False, None, f"{type(e).__name__}: {e}"[:120]
+
+
+def _nameservers(path):
+    try:
+        with open(path) as f:
+            return [l.split()[1] for l in f if l.strip().startswith("nameserver") and len(l.split()) > 1]
+    except OSError:
+        return []
+
+
+def detect_home_dns(gateway):
+    """Find the DNS servers the house hands out (what the family's devices use)."""
+    for path in ("/etc/resolv.pre-tailscale-backup.conf", "/etc/resolv.conf"):
+        ns = [n for n in _nameservers(path)
+              if n not in TAILSCALE_DNS and not n.startswith("127.") and n != "::1"]
+        if ns:
+            return ns[:2], path
+    return ([gateway] if gateway else []), "router address"
+
+
+def classify_dns(sys_ok, home_ok, public_ok):
+    """home_ok/public_ok may be None when not configured."""
+    if home_ok is False:
+        return "dns_all" if public_ok is False and not sys_ok else "dns_home"
+    if not sys_ok:
+        if home_ok is None and public_ok is False:
+            return "dns_all"
+        return "dns_local"
+    return "ok"
+
+
+class OutageTracker:
+    """Turns per-round results into outage rows (after N bad rounds in a row)."""
+    PRIORITY = {"router": 3, "internet": 2, "dns_all": 3, "dns_home": 2, "dns_local": 1}
+
+    def __init__(self, db, threshold):
+        self.db, self.threshold = db, threshold
+        self.streak, self.first, self.id, self.kind = 0, None, None, None
+
+    def close(self, end_ts):
+        if self.id is not None:
+            self.db.execute("UPDATE outages SET end_ts=? WHERE id=?", (end_ts, self.id))
+            start = self.db.execute("SELECT start_ts FROM outages WHERE id=?", (self.id,)).fetchone()[0]
+            log(f"RECOVERED after {fmt_dur(end_ts - start)}: {KIND_LABEL[self.kind]}")
+        self.streak, self.first, self.id, self.kind = 0, None, None, None
+
+    def update(self, ts, bad_kind):
+        if bad_kind is None:
+            self.close(ts)
+            return
+        self.streak += 1
+        if self.streak == 1:
+            self.first = ts
+        if self.id is None and self.streak >= self.threshold:
+            cur = self.db.execute("INSERT INTO outages (start_ts, end_ts, kind) VALUES (?,?,?)",
+                                  (self.first, None, bad_kind))
+            self.id, self.kind = cur.lastrowid, bad_kind
+            log(f"PROBLEM started: {KIND_LABEL[bad_kind]}")
+        elif self.id is not None and self.PRIORITY[bad_kind] > self.PRIORITY[self.kind]:
+            self.kind = bad_kind
+            self.db.execute("UPDATE outages SET kind=? WHERE id=?", (bad_kind, self.id))
+
+
+# --------------------------------------------------------------------------- main loop
+
 def ping_loop(cfg):
     db = connect(cfg)
     # Close anything left open by a crash / power cut at the last round we saw.
@@ -138,45 +296,74 @@ def ping_loop(cfg):
     db.execute("UPDATE outages SET end_ts=? WHERE end_ts IS NULL", (last or time.time(),))
     db.commit()
 
-    pool = cf.ThreadPoolExecutor(max_workers=len(cfg.targets) + 2)
+    pool = cf.ThreadPoolExecutor(max_workers=len(cfg.targets) + len(cfg.public_dns) + 6)
+    conn_tr = OutageTracker(db, cfg.outage_rounds)
+    dns_tr = OutageTracker(db, cfg.outage_rounds)
     gateway, gw_checked = None, 0.0
-    streak, first_fail_ts, outage_id, outage_kind = 0, None, None, None
+    home_dns, home_dns_src = [], ""
+    home_ever_ok, home_warned, n_rounds = False, False, 0
     prev_ts = None
     next_t = time.time()
     last_prune = 0.0
 
-    def close_outage(end_ts):
-        nonlocal outage_id, outage_kind
-        if outage_id is not None:
-            db.execute("UPDATE outages SET end_ts=? WHERE id=?", (end_ts, outage_id))
-            row = db.execute("SELECT start_ts FROM outages WHERE id=?", (outage_id,)).fetchone()
-            log(f"BACK ONLINE after {fmt_dur(end_ts - row[0])} ({outage_kind} outage)")
-        outage_id, outage_kind = None, None
-
     while not STOP.is_set():
         ts = time.time()
+        n_rounds += 1
 
         # Computer was asleep / monitor paused: don't let an outage span the gap.
-        if prev_ts is not None and ts - prev_ts > cfg.ping_interval * 3:
-            close_outage(prev_ts)
-            streak, first_fail_ts = 0, None
+        if prev_ts is not None and ts - prev_ts > max(cfg.ping_interval * 3, 30):
+            conn_tr.close(prev_ts)
+            dns_tr.close(prev_ts)
 
         if cfg.gateway.lower() != "auto":
             gateway = cfg.gateway
         elif gateway is None or ts - gw_checked > 300:
             gateway, gw_checked = detect_gateway() or gateway, ts
 
-        jobs = ([(gateway, "gateway")] if gateway else []) + [(t, "internet") for t in cfg.targets]
-        results = list(pool.map(lambda j: ping(j[0], cfg.ping_timeout), jobs))
+        if cfg.dns_check and (not home_dns or n_rounds % 60 == 0):
+            if cfg.home_dns.lower() == "auto":
+                new, src = detect_home_dns(gateway)
+            elif cfg.home_dns.lower() in ("none", "off", ""):
+                new, src = [], "disabled"
+            else:
+                new, src = _split(cfg.home_dns), "config.ini"
+            if new != home_dns:
+                home_dns, home_dns_src = new, src
+                log(f"Home DNS server(s): {', '.join(home_dns) or 'none'} (from {src})")
 
-        gw_ok = None
-        inet_ok = 0
-        for (host, role), (ok, rtt) in zip(jobs, results):
-            db.execute("INSERT INTO pings VALUES (?,?,?,?,?)", (ts, host, role, int(ok), rtt))
-            if role == "gateway":
-                gw_ok = ok
-            elif ok:
-                inet_ok += 1
+        # --- run every check in parallel
+        jobs = [("ping", "gateway", gateway, None)] if gateway else []
+        jobs += [("ping", "internet", t, None) for t in cfg.targets]
+        if cfg.dns_check:
+            name = cfg.dns_names[n_rounds % len(cfg.dns_names)]
+            jobs.append(("dns", "system", "system", name))
+            jobs += [("dns", "home", s, name) for s in home_dns]
+            jobs += [("dns", "public", s, name) for s in cfg.public_dns]
+
+        def run(j):
+            kind, role, host, name = j
+            if kind == "ping":
+                return ping(host, cfg.ping_timeout)
+            if role == "system":
+                return system_lookup(name)
+            return dns_query(host, name)
+        results = list(pool.map(run, jobs))
+
+        gw_ok, inet_ok = None, 0
+        dns_ok = {"system": None, "home": None, "public": None}
+        for (kind, role, host, name), res in zip(jobs, results):
+            if kind == "ping":
+                ok, rtt = res
+                db.execute("INSERT INTO pings VALUES (?,?,?,?,?)", (ts, host, role, int(ok), rtt))
+                if role == "gateway":
+                    gw_ok = ok
+                elif ok:
+                    inet_ok += 1
+            else:
+                ok, ms, err = res
+                db.execute("INSERT INTO dns_checks VALUES (?,?,?,?,?,?,?)",
+                           (ts, role, host, name, int(ok), ms, err))
+                dns_ok[role] = bool(dns_ok[role]) or ok  # any server on that path answering = ok
 
         if inet_ok > 0:
             status = "up"
@@ -185,33 +372,31 @@ def ping_loop(cfg):
         else:
             status = "internet"      # router fine, internet beyond it is down
 
-        db.execute("INSERT INTO rounds VALUES (?,?,?,?,?,?,?)",
-                   (ts, gateway, None if gw_ok is None else int(gw_ok), inet_ok,
-                    len(cfg.targets), status, cfg.ping_interval))
+        dns_status = None
+        if cfg.dns_check and status == "up":
+            if dns_ok["home"]:
+                home_ever_ok = True
+            if (not home_ever_ok and not home_warned and n_rounds >= 24 and dns_ok["public"]
+                    and home_dns):
+                home_warned = True
+                log(f"WARNING: home DNS {', '.join(home_dns)} has never answered. If your devices "
+                    "use a different DNS server, set home_dns in config.ini.")
+            dns_status = classify_dns(bool(dns_ok["system"]), dns_ok["home"], dns_ok["public"])
 
-        if status == "up":
-            close_outage(ts)
-            streak, first_fail_ts = 0, None
-        else:
-            streak += 1
-            if streak == 1:
-                first_fail_ts = ts
-            if outage_id is None and streak >= cfg.outage_rounds:
-                cur = db.execute("INSERT INTO outages (start_ts, end_ts, kind) VALUES (?,?,?)",
-                                 (first_fail_ts, None, status))
-                outage_id, outage_kind = cur.lastrowid, status
-                log(f"OUTAGE started ({status}): "
-                    + ("router/modem not answering" if status == "router"
-                       else "router OK but no internet hosts answering"))
-            elif outage_id is not None and status == "router" and outage_kind != "router":
-                outage_kind = "router"
-                db.execute("UPDATE outages SET kind='router' WHERE id=?", (outage_id,))
+        db.execute("INSERT INTO rounds (ts, gateway, gateway_ok, inet_ok, inet_total, status, "
+                   "interval, dns_status) VALUES (?,?,?,?,?,?,?,?)",
+                   (ts, gateway, None if gw_ok is None else int(gw_ok), inet_ok,
+                    len(cfg.targets), status, cfg.ping_interval, dns_status))
+
+        conn_tr.update(ts, None if status == "up" else status)
+        # while the connection itself is down, DNS failing is expected - not a separate problem
+        dns_tr.update(ts, dns_status if dns_status not in (None, "ok") else None)
         db.commit()
         prev_ts = ts
 
         if ts - last_prune > 86400 and cfg.keep_days > 0:
             cutoff = ts - cfg.keep_days * 86400
-            for t in ("pings", "rounds", "speedtests"):
+            for t in ("pings", "rounds", "speedtests", "dns_checks"):
                 db.execute(f"DELETE FROM {t} WHERE ts < ?", (cutoff,))
             db.execute("DELETE FROM outages WHERE end_ts IS NOT NULL AND end_ts < ?", (cutoff,))
             db.commit()
@@ -222,7 +407,9 @@ def ping_loop(cfg):
             next_t = time.time() + cfg.ping_interval
         STOP.wait(max(0.0, next_t - time.time()))
 
-    close_outage(prev_ts or time.time())
+    end = prev_ts or time.time()
+    conn_tr.close(end)
+    dns_tr.close(end)
     db.commit()
     pool.shutdown(wait=False)
 
@@ -250,10 +437,27 @@ def run_ookla(cfg):
     if cfg.speed_server:
         cmd += ["--server-id", cfg.speed_server]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-    lines = [l for l in r.stdout.splitlines() if l.strip().startswith("{")]
-    if r.returncode != 0 or not lines:
-        raise RuntimeError((r.stderr or r.stdout).strip()[-300:] or "speedtest failed")
-    j = json.loads(lines[-1])
+    result, msgs = None, []
+    for line in (r.stdout + "\n" + r.stderr).splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            if line:
+                msgs.append(line)
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if obj.get("type") == "log":
+            msgs.append(obj.get("message", ""))
+        elif "download" in obj:
+            result = obj
+    if result is None:
+        msg = "; ".join(dict.fromkeys(m for m in msgs if m)) or "speedtest failed"
+        if "[-3]" in msg or "Try again" in msg:
+            msg = "DNS lookup failed (could not look up the test servers' names) - " + msg
+        raise RuntimeError(msg[:300])
+    j = result
     s = j.get("server", {})
     return dict(down_mbps=j["download"]["bandwidth"] * 8 / 1e6,
                 up_mbps=j["upload"]["bandwidth"] * 8 / 1e6,
@@ -374,7 +578,7 @@ def run_speedtest(cfg, db):
             f"ping {r['ping_ms']:.0f} ms")
         res = (True, r, method)
     except Exception as e:
-        err = f"{type(e).__name__}: {e}"[:400]
+        err = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:400]
         db.execute("INSERT INTO speedtests (ts, method, ok, error) VALUES (?,?,0,?)",
                    (ts, method, err))
         log(f"Speed test FAILED ({method}): {err}")
@@ -427,25 +631,48 @@ def segments_from_rounds(rounds):
     return segs
 
 
+VIEW_STATUS = ("CASE WHEN status='up' AND dns_status IN ('dns_home','dns_all','dns_local') "
+               "THEN dns_status ELSE status END")
+
+
 def summarize(db, t0, t1):
-    rounds = db.execute("SELECT ts, status, interval FROM rounds WHERE ts>=? AND ts<? ORDER BY ts",
-                        (t0, t1)).fetchall()
+    now = time.time()
+    rounds = db.execute(f"SELECT ts, {VIEW_STATUS}, interval FROM rounds WHERE ts>=? AND ts<? "
+                        "ORDER BY ts", (t0, t1)).fetchall()
     segs = segments_from_rounds(rounds)
     monitored = sum(e - s for s, e, _ in segs)
-    down = sum(e - s for s, e, st in segs if st != "up")
+    down = sum(e - s for s, e, st in segs if st in HOUSE_DOWN)
+    local_dns = sum(e - s for s, e, st in segs if st == "dns_local")
     outs = db.execute(
         "SELECT start_ts, COALESCE(end_ts, ?), kind FROM outages "
         "WHERE start_ts<? AND COALESCE(end_ts, ?)>=? ORDER BY start_ts",
-        (time.time(), t1, time.time(), t0)).fetchall()
+        (now, t1, now, t0)).fetchall()
     sts = db.execute("SELECT ts, method, ok, down_mbps, up_mbps, ping_ms, jitter_ms, loss_pct, "
                      "server, isp, error FROM speedtests WHERE ts>=? AND ts<? ORDER BY ts",
                      (t0, t1)).fetchall()
     okst = [s for s in sts if s[2]]
     pk = db.execute("SELECT COUNT(*), SUM(ok) FROM pings WHERE role='internet' AND ts>=? AND ts<?",
                     (t0, t1)).fetchone()
-    return dict(rounds=rounds, segs=segs, monitored=monitored, down=down, outages=outs,
+    # DNS success per path, only counting moments when the connection itself was up
+    dns = {}
+    for path, server, ok, ms in db.execute(
+            "SELECT d.path, d.server, d.ok, d.ms FROM dns_checks d JOIN rounds r ON r.ts = d.ts "
+            "WHERE d.ts>=? AND d.ts<? AND r.status='up'", (t0, t1)):
+        x = dns.setdefault(path, {"n": 0, "fail": 0, "ms": [], "servers": set()})
+        x["n"] += 1
+        x["fail"] += 0 if ok else 1
+        x["servers"].add(server)
+        if ok and ms is not None:
+            x["ms"].append(ms)
+    return dict(rounds=rounds, segs=segs, monitored=monitored, down=down, local_dns=local_dns,
+                outages=outs, conn_outs=[o for o in outs if o[2] in CONN_KINDS],
+                dns_outs=[o for o in outs if o[2] in DNS_KINDS], dns=dns,
                 speedtests=sts, ok_tests=okst,
                 ping_total=pk[0] or 0, ping_lost=(pk[0] or 0) - (pk[1] or 0))
+
+
+PATH_LABEL = {"home": "Home DNS (what family devices use)", "public": "Public DNS (1.1.1.1 / 8.8.8.8)",
+              "system": "This PC's normal lookup (via Tailscale if installed)"}
 
 
 # --------------------------------------------------------------------------- status
@@ -453,7 +680,7 @@ def summarize(db, t0, t1):
 def cmd_status(cfg):
     db = connect(cfg)
     now = time.time()
-    last = db.execute("SELECT ts, status, gateway, inet_ok, inet_total FROM rounds "
+    last = db.execute("SELECT ts, status, gateway, inet_ok, inet_total, dns_status FROM rounds "
                       "ORDER BY ts DESC LIMIT 1").fetchone()
     if not last:
         print("No data yet. Is the monitor running?  (sudo systemctl status netwatch)")
@@ -461,32 +688,40 @@ def cmd_status(cfg):
     age = now - last[0]
     print(f"Last check: {fmt_ts(last[0])} ({fmt_dur(age)} ago)"
           + ("   <-- monitor looks STOPPED" if age > cfg.ping_interval * 6 else ""))
-    print(f"  status: {last[1].upper()}   router {last[2]}   internet hosts answering {last[3]}/{last[4]}")
-    open_o = db.execute("SELECT start_ts, kind FROM outages WHERE end_ts IS NULL").fetchone()
-    if open_o:
-        print(f"  ONGOING {open_o[1]} outage since {fmt_ts(open_o[0])} ({fmt_dur(now - open_o[0])})")
+    print(f"  connection: {last[1].upper()}   router {last[2]}   internet hosts answering {last[3]}/{last[4]}")
+    print(f"  DNS: {KIND_LABEL.get(last[5], 'OK') if last[5] else 'not checked'}")
+    for st, kind in db.execute("SELECT start_ts, kind FROM outages WHERE end_ts IS NULL"):
+        print(f"  ONGOING: {KIND_LABEL[kind]} since {fmt_ts(st)} ({fmt_dur(now - st)})")
+    s = None
     for label, span in (("Last 24 hours", 86400), ("Last 7 days", 7 * 86400)):
         s = summarize(db, now - span, now)
         up = 100 * (1 - s["down"] / s["monitored"]) if s["monitored"] else 0
-        print(f"\n{label}: monitored {fmt_dur(s['monitored'])}, internet up {up:.2f}%")
-        print(f"  dropouts: {len(s['outages'])}, total down {fmt_dur(s['down'])}"
-              + (f", longest {fmt_dur(max(e - st for st, e, _ in s['outages']))}" if s['outages'] else ""))
+        print(f"\n{label}: monitored {fmt_dur(s['monitored'])}, internet usable {up:.2f}%")
+        print(f"  connection dropouts: {len(s['conn_outs'])}   DNS failures: {len(s['dns_outs'])}   "
+              f"total unusable: {fmt_dur(s['down'])}")
+        for path in ("home", "public", "system"):
+            x = s["dns"].get(path)
+            if x and x["n"]:
+                med = f", median {statistics.median(x['ms']):.0f} ms" if x["ms"] else ""
+                print(f"  {PATH_LABEL[path]}: {100 * x['fail'] / x['n']:.2f}% failed{med}")
         if s["ok_tests"]:
             d = [t[3] for t in s["ok_tests"]]
             u = [t[4] for t in s["ok_tests"]]
             print(f"  speed tests: {len(s['ok_tests'])} ok, {len(s['speedtests']) - len(s['ok_tests'])} failed; "
                   f"download avg {statistics.mean(d):.1f} (min {min(d):.1f}) Mbps, "
                   f"upload avg {statistics.mean(u):.1f} (min {min(u):.1f}) Mbps")
-    if open_o is None and s["outages"]:
-        print("\nRecent dropouts:")
-        for st, e, k in s["outages"][-8:]:
-            print(f"  {fmt_ts(st)}  {fmt_dur(e - st):>9}  {k}")
+    if s and s["outages"]:
+        print("\nRecent problems:")
+        for st, e, k in s["outages"][-10:]:
+            print(f"  {fmt_ts(st)}  {fmt_dur(e - st):>9}  {KIND_LABEL[k]}")
 
 
 # --------------------------------------------------------------------------- report
 
 COL = {"up": "#2e9e5b", "internet": "#d64545", "router": "#e8902a", "none": "#e4e4e4",
+       "dns_home": "#8e44ad", "dns_all": "#4a235a", "dns_local": "#9fb3c8",
        "down": "#2f6fd6", "upload": "#8a4fd1", "grid": "#e9e9e9", "text": "#444"}
+PATH_COL = {"home": "#8e44ad", "public": "#2f6fd6", "system": "#7a7a7a"}
 
 
 def time_ticks(t0, t1):
@@ -574,8 +809,9 @@ def svg_day_timeline(segs, t0, t1):
             a, b = max(s, ds), min(e, de)
             xa = L + (a - ds) / 86400 * pw
             wb = max(1.2 if st != "up" else 0.3, (b - a) / 86400 * pw)
+            label = KIND_LABEL.get(st, "Working")
             o.append(f'<rect x="{xa:.2f}" y="{yy}" width="{wb:.2f}" height="{RH - 5}" fill="{COL[st]}">'
-                     f'<title>{st}: {fmt_ts(a, "%H:%M:%S")} – {fmt_ts(b, "%H:%M:%S")} ({fmt_dur(b - a)})'
+                     f'<title>{label}: {fmt_ts(a, "%H:%M:%S")} – {fmt_ts(b, "%H:%M:%S")} ({fmt_dur(b - a)})'
                      f'</title></rect>')
         for h in range(3, 24, 3):
             xx = L + h / 24 * pw
@@ -594,15 +830,15 @@ def build_report(cfg, days, out_path, quiet=False):
     if first:
         t0 = max(t0, first - 600)
 
-    # latency + loss buckets
     span = t1 - t0
     want = span / 480
     bucket = next((b for b in (60, 300, 600, 900, 1800, 3600) if b >= want), 3600)
-    rows = db.execute(
-        "SELECT CAST(ts/? AS INTEGER)*? AS b, target, role, ok, rtt_ms FROM pings "
-        "WHERE ts>=? ORDER BY ts", (bucket, bucket, t0)).fetchall()
+
+    # --- ping latency + loss
     rtt, loss = {}, {}
-    for b, target, role, ok, r in rows:
+    for b, role, ok, r in db.execute(
+            "SELECT CAST(ts/? AS INTEGER)*?, role, ok, rtt_ms FROM pings WHERE ts>=?",
+            (bucket, bucket, t0)):
         key = "Router" if role == "gateway" else "Internet"
         rtt.setdefault(key, {}).setdefault(b, [])
         if ok and r is not None:
@@ -621,6 +857,33 @@ def build_report(cfg, days, out_path, quiet=False):
     all_lat = sorted(v for k in rtt.values() for vs in k.values() for v in vs)
     lat_cap = all_lat[int(len(all_lat) * 0.99)] * 1.3 if all_lat else None
 
+    # --- DNS lookup time + failures
+    dms, dfail = {}, {}
+    for b, path, ok, ms in db.execute(
+            "SELECT CAST(d.ts/? AS INTEGER)*?, d.path, d.ok, d.ms FROM dns_checks d "
+            "JOIN rounds r ON r.ts = d.ts WHERE d.ts>=? AND r.status='up'", (bucket, bucket, t0)):
+        dms.setdefault(path, {}).setdefault(b, [])
+        if ok and ms is not None:
+            dms[path][b].append(ms)
+    for b, st in db.execute(
+            "SELECT CAST(ts/? AS INTEGER)*?, dns_status FROM rounds WHERE ts>=? AND status='up' "
+            "AND dns_status IS NOT NULL", (bucket, bucket, t0)):
+        f = dfail.setdefault(b, {"n": 0, "bad": 0, "kind": None})
+        f["n"] += 1
+        if st in ("dns_home", "dns_all"):
+            f["bad"] += 1
+            f["kind"] = "dns_all" if st == "dns_all" or f["kind"] == "dns_all" else "dns_home"
+    dns_series = []
+    for path in ("home", "public", "system"):
+        if path in dms:
+            pts = [(b + bucket / 2, statistics.median(v) if v else None) for b, v in sorted(dms[path].items())]
+            dns_series.append((PATH_LABEL[path], PATH_COL[path], pts, False))
+    dns_bars = [(b, b + bucket, min(1, f["bad"] / f["n"]), COL[f["kind"]])
+                for b, f in sorted(dfail.items()) if f["bad"]]
+    all_dms = sorted(v for p in dms.values() for vs in p.values() for v in vs)
+    dns_cap = all_dms[int(len(all_dms) * 0.98)] * 1.3 if all_dms else None
+    has_dns = bool(dms)
+
     okst = s["ok_tests"]
     speed_series = [
         ("Download Mbps", COL["down"], [(t[0], t[3]) for t in okst], True),
@@ -629,17 +892,23 @@ def build_report(cfg, days, out_path, quiet=False):
     fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if not t[2]]
 
     up_pct = 100 * (1 - s["down"] / s["monitored"]) if s["monitored"] else 0
-    longest = max((e - st for st, e, _ in s["outages"]), default=0)
+    longest = max((e - st for st, e, k in s["outages"] if k in HOUSE_DOWN), default=0)
     dl = [t[3] for t in okst]
     ul = [t[4] for t in okst]
     loss_pct = 100 * s["ping_lost"] / s["ping_total"] if s["ping_total"] else 0
-    n_router = sum(1 for o in s["outages"] if o[2] == "router")
+    n_router = sum(1 for o in s["conn_outs"] if o[2] == "router")
+    n_dns_house = sum(1 for o in s["dns_outs"] if o[2] in ("dns_home", "dns_all"))
+    n_dns_local = len(s["dns_outs"]) - n_dns_house
+    home = s["dns"].get("home")
+    home_fail = f"{100 * home['fail'] / home['n']:.2f}% of home DNS lookups failed" if home and home["n"] else "DNS not checked yet"
 
     cards = [
-        ("Internet available", f"{up_pct:.2f}%", f"of {fmt_dur(s['monitored'])} monitored"),
-        ("Dropouts", str(len(s["outages"])),
-         f"{n_router} router-side, {len(s['outages']) - n_router} ISP-side"),
-        ("Total time down", fmt_dur(s["down"]), f"longest {fmt_dur(longest)}"),
+        ("Internet usable", f"{up_pct:.2f}%", f"of {fmt_dur(s['monitored'])} monitored"),
+        ("Connection dropouts", str(len(s["conn_outs"])),
+         f"{n_router} router-side, {len(s['conn_outs']) - n_router} ISP-side"),
+        ("DNS failures", str(n_dns_house),
+         home_fail + (f" · +{n_dns_local} on this PC only" if n_dns_local else "")),
+        ("Total time unusable", fmt_dur(s["down"]), f"longest {fmt_dur(longest)}"),
         ("Packet loss", f"{loss_pct:.2f}%", f"{s['ping_lost']:,} of {s['ping_total']:,} pings"),
         ("Download", f"{statistics.mean(dl):.0f} Mbps" if dl else "–",
          f"min {min(dl):.0f} · max {max(dl):.0f}" if dl else "no tests yet"),
@@ -651,8 +920,8 @@ def build_report(cfg, days, out_path, quiet=False):
 
     out_rows = "".join(
         f"<tr><td>{fmt_ts(st)}</td><td>{fmt_ts(e, '%H:%M:%S')}</td><td>{fmt_dur(e - st)}</td>"
-        f"<td><span class='tag {k}'>{'Router / LAN' if k == 'router' else 'Internet (ISP side)'}</span></td></tr>"
-        for st, e, k in reversed(s["outages"])) or "<tr><td colspan=4>No dropouts recorded 🎉</td></tr>"
+        f"<td><span class='tag' style='background:{COL[k]}'>{html.escape(KIND_LABEL[k])}</span></td></tr>"
+        for st, e, k in reversed(s["outages"])) or "<tr><td colspan=4>Nothing recorded 🎉</td></tr>"
     st_rows = "".join(
         f"<tr><td>{fmt_ts(t[0])}</td>"
         + (f"<td>{t[3]:.1f}</td><td>{t[4]:.1f}</td><td>{(t[5] or 0):.0f}</td>"
@@ -660,7 +929,29 @@ def build_report(cfg, days, out_path, quiet=False):
            else f"<td colspan=4 class='bad'>FAILED – {html.escape(t[10] or '')}</td>")
         + "</tr>" for t in reversed(s["speedtests"][-200:])) or "<tr><td colspan=5>No speed tests yet</td></tr>"
 
+    dns_rows = ""
+    for path in ("home", "public", "system"):
+        x = s["dns"].get(path)
+        if x and x["n"]:
+            med = f"{statistics.median(x['ms']):.0f} ms" if x["ms"] else "–"
+            dns_rows += (f"<tr><td><i class='dot' style='background:{PATH_COL[path]}'></i>{PATH_LABEL[path]}</td>"
+                         f"<td>{html.escape(', '.join(sorted(x['servers'])))}</td>"
+                         f"<td>{x['n']:,}</td><td>{100 * x['fail'] / x['n']:.2f}%</td><td>{med}</td></tr>")
+    dns_section = f"""
+<h2>DNS (looking up website names)</h2>
+<div class="panel">{svg_line_chart(dns_series, t0, t1, "ms", bars=dns_bars, ymax=dns_cap)}
+<p class="note">Lines = median time to look up a name. Purple bars = share of checks where the home DNS failed
+(dark purple = DNS failed everywhere). Only counted while the connection itself was up.</p>
+<table><tr><th>Path</th><th>Server</th><th>Lookups</th><th>Failed</th><th>Median</th></tr>{dns_rows}</table>
+<p class="note">If <b>home DNS</b> fails while public DNS works, the router (or ISP's DNS) is the weak point –
+websites stop loading even though the line is up. Fix: set the router's DNS to 1.1.1.1 / 8.8.8.8.
+Failures on <b>this PC's normal lookup</b> only affect this monitoring PC (e.g. Tailscale), not the family.</p>
+</div>""" if has_dns else ""
+
     gen = dt.datetime.now().strftime("%A %d %B %Y, %H:%M")
+    legend = "".join(f'<span><i style="background:{COL[k]}"></i>{html.escape(lbl)}</span>'
+                     for k, lbl in [("up", "Working")] + list(KIND_LABEL.items()) +
+                     [("none", "Not monitored (PC off / asleep)")])
     page = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Internet report – {gen}</title><style>
@@ -671,36 +962,31 @@ h1{{font-size:24px;margin:0}} h2{{font-size:17px;margin:28px 0 6px}} .sub{{color
 .card .k{{color:#666;font-size:13px}} .card .v{{font-size:24px;font-weight:650;margin:2px 0}} .card .s{{color:#888;font-size:12px}}
 .panel{{background:#fff;border:1px solid #e3e3e3;border-radius:10px;padding:12px 14px}}
 .chart{{width:100%;height:auto;display:block}} .ax{{font-size:11px;fill:{COL['text']}}}
-.legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{margin-right:14px}}
-.legend i{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
+.legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{margin-right:14px;white-space:nowrap}}
+.legend i,.dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
 table{{border-collapse:collapse;width:100%;font-size:13.5px}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
-th{{color:#666;font-weight:600}} .bad{{color:#b52a2a}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
-.tag.internet{{background:{COL['internet']}}} .tag.router{{background:{COL['router']}}}
+th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
 .scroll{{max-height:420px;overflow:auto}} .note{{color:#666;font-size:13px}}
 </style></head><body>
 <h1>Internet connection report</h1>
 <div class="sub">Last {days:g} days · generated {gen} · checks every {cfg.ping_interval:g}s, speed test every {cfg.speed_every / 60:g} min</div>
 <div class="cards">{cards_html}</div>
 
-<h2>When was the internet down?</h2>
-<div class="panel"><div class="legend">
-<span><i style="background:{COL['up']}"></i>Working</span>
-<span><i style="background:{COL['internet']}"></i>Internet down (router OK → ISP / line side)</span>
-<span><i style="background:{COL['router']}"></i>Router/modem not answering</span>
-<span><i style="background:{COL['none']}"></i>Not monitored (PC off / asleep)</span></div>
+<h2>When was the internet not working?</h2>
+<div class="panel"><div class="legend">{legend}</div>
 {svg_day_timeline(s['segs'], t0, t1)}
-<p class="note">Hover a coloured block to see exact times.</p></div>
-
+<p class="note">Hover (or tap) a coloured block to see exact times.</p></div>
+{dns_section}
 <h2>Speed tests</h2>
 <div class="panel">{svg_line_chart(speed_series, t0, t1, "Mbps", bars=fail_bars)}
-<p class="note">Red bars = speed test failed (no connection).</p></div>
+<p class="note">Red bars = speed test failed (the reason is in the speed test log below).</p></div>
 
 <h2>Latency &amp; packet loss</h2>
-<div class="panel">{svg_line_chart(lat_series, t0, t1, "ms", bars=[(a, b, f, c) for a, b, f, c in loss_bars], ymax=lat_cap)}
+<div class="panel">{svg_line_chart(lat_series, t0, t1, "ms", bars=loss_bars, ymax=lat_cap)}
 <p class="note">Lines = median ping per {fmt_dur(bucket)}. Red bars = share of internet pings lost in that period (full height = 100%).</p></div>
 
-<h2>Dropout log</h2>
-<div class="panel scroll"><table><tr><th>Started</th><th>Ended</th><th>Length</th><th>Where</th></tr>{out_rows}</table></div>
+<h2>Problem log (dropouts &amp; DNS failures)</h2>
+<div class="panel scroll"><table><tr><th>Started</th><th>Ended</th><th>Length</th><th>What</th></tr>{out_rows}</table></div>
 
 <h2>Speed test log</h2>
 <div class="panel scroll"><table><tr><th>Time</th><th>Down Mbps</th><th>Up Mbps</th><th>Ping ms</th><th>Server</th></tr>{st_rows}</table></div>
@@ -712,10 +998,10 @@ th{{color:#666;font-weight:600}} .bad{{color:#b52a2a}} .tag{{padding:1px 7px;bor
     d = os.path.dirname(os.path.abspath(out_path))
     with open(os.path.join(d, "outages.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["start", "end", "duration_seconds", "where"])
+        w.writerow(["start", "end", "duration_seconds", "what"])
         for st, e, k in s["outages"]:
             w.writerow([fmt_ts(st, "%Y-%m-%d %H:%M:%S"), fmt_ts(e, "%Y-%m-%d %H:%M:%S"), round(e - st),
-                        "router/LAN" if k == "router" else "internet/ISP"])
+                        KIND_LABEL[k]])
     with open(os.path.join(d, "speedtests.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["time", "method", "ok", "download_mbps", "upload_mbps", "ping_ms", "jitter_ms",
