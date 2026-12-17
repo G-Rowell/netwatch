@@ -6,7 +6,7 @@ netwatch runs in the background on a Linux PC that's plugged into the router by 
    - **when** the internet dropped and for how long, to the second
    - **where** the fault was: *router/modem not answering* (home side) vs *router fine but no internet* (ISP / line side)
 2. **DNS checks, every 5 seconds.** DNS is how devices turn names like google.com into addresses. When it fails, websites and apps stop loading even though the connection is fine, so to the family it looks exactly like a dropout. netwatch looks up a name three ways (the house's own DNS, public DNS, and this PC's normal lookup) to pinpoint which one is failing.
-3. **Speed tests, every 30 minutes.** It records download, upload and ping, and it also records failed tests.
+3. **Speed tests, every hour.** It records download, upload and ping, and it also records failed tests.
 
 It builds a single-page **report** (`data/report.html`) with a day-by-day dropout timeline, speed and latency charts, and logs. It also writes **CSV files** you can send to the ISP.
 
@@ -63,7 +63,7 @@ After editing, restart: `sudo systemctl restart netwatch`
 
 - `ping_interval_seconds`: how often to check (default 5).
 - `outage_after_failed_rounds`: how many failed checks in a row count as a dropout (default 2, i.e. 10 seconds).
-- `speedtest_interval_minutes`: default 30. **Each test downloads/uploads a lot of data (roughly 100–500 MB on fast plans).** On a capped or mobile/satellite plan, set it to 120 or more. 30-minute tests on a 100 Mbps plan can add up to a few hundred GB a month.
+- `speedtest_interval_minutes`: default 60. Speed tests don't catch dropouts (the 5-second checks do). They max out the line for ~20 seconds each, so testing too often can itself disrupt video calls, and Ookla rate-limits frequent testing. When that happens netwatch marks the test as *skipped* and waits 2, 4, then 8 hours before trying again. **Each test downloads/uploads a lot of data (roughly 100–500 MB on fast plans).** On a capped or mobile/satellite plan, set it to 120 or more. 30-minute tests on a 100 Mbps plan can add up to a few hundred GB a month.
 - `speedtest_method`:
   - `ookla`: Speedtest.net's official CLI. Most accurate, and it's what ISPs recognise.
   - `speedtest-cli`: the older Python client (`sudo apt install speedtest-cli`).

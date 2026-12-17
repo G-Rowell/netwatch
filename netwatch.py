@@ -44,7 +44,7 @@ DEFAULTS = {
     "public_dns": "1.1.1.1, 8.8.8.8",
     "dns_names": "google.com, apple.com, microsoft.com, wikipedia.org, amazon.com, netflix.com, "
                  "youtube.com, facebook.com, bing.com, cloudflare.com",
-    "speedtest_interval_minutes": "30",
+    "speedtest_interval_minutes": "60",
     "speedtest_method": "auto",
     "speedtest_server_id": "",
     "data_dir": "data",
@@ -131,6 +131,10 @@ def connect(cfg):
             db = sqlite3.connect(cfg.db_path, timeout=30)
             db.execute("PRAGMA journal_mode=WAL")
             db.executescript(SCHEMA)
+            db.execute("UPDATE speedtests SET ok=-1, error='Skipped - Ookla says too many tests were run "
+                       "from this connection' WHERE ok=0 AND (error LIKE '%Limit reached%' "
+                       "OR error LIKE '%Too many requests%' OR error LIKE '%HTTP 429%')")
+            db.commit()
             cols = [r[1] for r in db.execute("PRAGMA table_info(rounds)")]
             if "dns_status" not in cols:  # upgrade databases from older versions
                 db.execute("ALTER TABLE rounds ADD COLUMN dns_status TEXT")
@@ -416,6 +420,13 @@ def ping_loop(cfg):
 
 # --------------------------------------------------------------------------- speed tests
 
+class RateLimited(RuntimeError):
+    """The speed test service refused because we tested too often."""
+
+
+RATE_LIMIT_HINTS = ("limit reached", "too many requests", "rate-limited", "http 429")
+
+
 def pick_method(cfg):
     if cfg.speed_method in ("ookla", "speedtest-cli", "cloudflare"):
         return cfg.speed_method
@@ -454,6 +465,8 @@ def run_ookla(cfg):
             result = obj
     if result is None:
         msg = "; ".join(dict.fromkeys(m for m in msgs if m)) or "speedtest failed"
+        if any(h in msg.lower() for h in RATE_LIMIT_HINTS):
+            raise RateLimited("Ookla says too many tests were run from this connection")
         if "[-3]" in msg or "Try again" in msg:
             msg = "DNS lookup failed (could not look up the test servers' names) - " + msg
         raise RuntimeError(msg[:300])
@@ -488,8 +501,9 @@ CF_HDRS = {"User-Agent": "Mozilla/5.0 (X11; Linux x86_64) netwatch/1.1"}
 def _cf_check(resp, what):
     if resp.status != 200:
         body = resp.read(300).decode("utf-8", "replace").strip()
-        hint = " (rate-limited by Cloudflare - install Ookla's speedtest CLI, see README)" if resp.status == 429 else ""
-        raise RuntimeError(f"Cloudflare {what} returned HTTP {resp.status}{hint}")
+        if resp.status == 429:
+            raise RateLimited("Cloudflare says too many tests were run from this connection")
+        raise RuntimeError(f"Cloudflare {what} returned HTTP {resp.status}")
 
 
 def _cf_worker(kind, deadline, counter, lock, errors):
@@ -577,6 +591,12 @@ def run_speedtest(cfg, db):
         log(f"Speed test ({method}): {r['down_mbps']:.1f} down / {r['up_mbps']:.1f} up Mbps, "
             f"ping {r['ping_ms']:.0f} ms")
         res = (True, r, method)
+    except RateLimited as e:
+        err = f"Skipped - {e}. Pausing speed tests for a while."
+        db.execute("INSERT INTO speedtests (ts, method, ok, error) VALUES (?,?,-1,?)",
+                   (ts, method, err))
+        log(f"Speed test SKIPPED ({method}): {e}")
+        res = (None, err, method)
     except Exception as e:
         err = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:400]
         db.execute("INSERT INTO speedtests (ts, method, ok, error) VALUES (?,?,0,?)",
@@ -592,14 +612,21 @@ def speed_loop(cfg):
         return
     db = connect(cfg)
     STOP.wait(60)  # let the ping loop settle first
+    backoff = 0.0
     while not STOP.is_set():
         start = time.time()
-        run_speedtest(cfg, db)
+        ok = run_speedtest(cfg, db)[0]
+        if ok is None:  # rate-limited: wait 2h, then 4h, 8h ... (max 12h) before trying again
+            backoff = min(12 * 3600, backoff * 2 if backoff else 2 * 3600)
+            log(f"Next speed test in {fmt_dur(max(backoff, cfg.speed_every))} (rate limit back-off)")
+        elif ok:
+            backoff = 0.0
         try:
             build_report(cfg, cfg.report_days, os.path.join(cfg.data_dir, "report.html"), quiet=True)
         except Exception as e:
             log(f"report refresh failed: {e}")
-        STOP.wait(max(30.0, cfg.speed_every - (time.time() - start)))
+        wait = max(cfg.speed_every, backoff) if ok is None else cfg.speed_every
+        STOP.wait(max(30.0, wait - (time.time() - start)))
 
 
 # --------------------------------------------------------------------------- helpers
@@ -650,7 +677,7 @@ def summarize(db, t0, t1):
     sts = db.execute("SELECT ts, method, ok, down_mbps, up_mbps, ping_ms, jitter_ms, loss_pct, "
                      "server, isp, error FROM speedtests WHERE ts>=? AND ts<? ORDER BY ts",
                      (t0, t1)).fetchall()
-    okst = [s for s in sts if s[2]]
+    okst = [s for s in sts if s[2] == 1]
     pk = db.execute("SELECT COUNT(*), SUM(ok) FROM pings WHERE role='internet' AND ts>=? AND ts<?",
                     (t0, t1)).fetchone()
     # DNS success per path, only counting moments when the connection itself was up
@@ -707,7 +734,9 @@ def cmd_status(cfg):
         if s["ok_tests"]:
             d = [t[3] for t in s["ok_tests"]]
             u = [t[4] for t in s["ok_tests"]]
-            print(f"  speed tests: {len(s['ok_tests'])} ok, {len(s['speedtests']) - len(s['ok_tests'])} failed; "
+            n_skip = sum(1 for t in s["speedtests"] if t[2] == -1)
+            n_fail = len(s["speedtests"]) - len(s["ok_tests"]) - n_skip
+            print(f"  speed tests: {len(s['ok_tests'])} ok, {n_fail} failed, {n_skip} skipped (rate limit); "
                   f"download avg {statistics.mean(d):.1f} (min {min(d):.1f}) Mbps, "
                   f"upload avg {statistics.mean(u):.1f} (min {min(u):.1f}) Mbps")
     if s and s["outages"]:
@@ -889,7 +918,7 @@ def build_report(cfg, days, out_path, quiet=False):
         ("Download Mbps", COL["down"], [(t[0], t[3]) for t in okst], True),
         ("Upload Mbps", COL["upload"], [(t[0], t[4]) for t in okst], True),
     ]
-    fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if not t[2]]
+    fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if t[2] == 0]
 
     up_pct = 100 * (1 - s["down"] / s["monitored"]) if s["monitored"] else 0
     longest = max((e - st for st, e, k in s["outages"] if k in HOUSE_DOWN), default=0)
@@ -925,7 +954,8 @@ def build_report(cfg, days, out_path, quiet=False):
     st_rows = "".join(
         f"<tr><td>{fmt_ts(t[0])}</td>"
         + (f"<td>{t[3]:.1f}</td><td>{t[4]:.1f}</td><td>{(t[5] or 0):.0f}</td>"
-           f"<td>{html.escape(t[8] or '')}</td>" if t[2]
+           f"<td>{html.escape(t[8] or '')}</td>" if t[2] == 1
+           else f"<td colspan=4 class='skip'>{html.escape(t[10] or '')}</td>" if t[2] == -1
            else f"<td colspan=4 class='bad'>FAILED – {html.escape(t[10] or '')}</td>")
         + "</tr>" for t in reversed(s["speedtests"][-200:])) or "<tr><td colspan=5>No speed tests yet</td></tr>"
 
@@ -965,7 +995,7 @@ h1{{font-size:24px;margin:0}} h2{{font-size:17px;margin:28px 0 6px}} .sub{{color
 .legend{{font-size:12px;color:#555;margin-bottom:4px}} .legend span{{display:inline-block;margin:0 14px 3px 0}}
 .legend i,.dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
 table{{border-collapse:collapse;width:100%;font-size:13.5px}} .panel{{overflow-x:auto}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
-th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
+th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .skip{{color:#888;font-style:italic}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
 .scroll{{max-height:420px;overflow:auto}} .note{{color:#666;font-size:13px}}
 </style></head><body>
 <h1>Internet connection report</h1>
