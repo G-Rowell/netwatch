@@ -30,6 +30,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -50,9 +51,12 @@ DEFAULTS = {
     "data_dir": "data",
     "keep_days": "180",
     "report_days": "7",
+    "quick_check_minutes": "5",
+    "quick_check_url": "https://speed.cloudflare.com/__down?bytes=5000000",
 }
 
 STOP = threading.Event()
+SPEEDTEST_RUNNING = threading.Event()  # quick checks pause while a full test loads the line
 
 # Connection problems (counted as "internet not usable" for the house)
 CONN_KINDS = ("internet", "router")
@@ -102,6 +106,8 @@ class Config:
         self.data_dir = d if os.path.isabs(d) else os.path.join(HERE, d)
         self.keep_days = c.getint("keep_days")
         self.report_days = c.getfloat("report_days")
+        self.quick_every = max(0.0, c.getfloat("quick_check_minutes")) * 60
+        self.quick_url = c.get("quick_check_url").strip()
         os.makedirs(self.data_dir, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "netwatch.sqlite")
 
@@ -122,6 +128,9 @@ CREATE TABLE IF NOT EXISTS speedtests (
     ts REAL, method TEXT, ok INTEGER, down_mbps REAL, up_mbps REAL, ping_ms REAL,
     jitter_ms REAL, loss_pct REAL, server TEXT, isp TEXT, error TEXT);
 CREATE INDEX IF NOT EXISTS speedtests_ts ON speedtests(ts);
+CREATE TABLE IF NOT EXISTS quick_checks (ts REAL, ok INTEGER, mbps REAL, bytes INTEGER, secs REAL,
+    error TEXT);
+CREATE INDEX IF NOT EXISTS quick_checks_ts ON quick_checks(ts);
 """
 
 
@@ -400,7 +409,7 @@ def ping_loop(cfg):
 
         if ts - last_prune > 86400 and cfg.keep_days > 0:
             cutoff = ts - cfg.keep_days * 86400
-            for t in ("pings", "rounds", "speedtests", "dns_checks"):
+            for t in ("pings", "rounds", "speedtests", "dns_checks", "quick_checks"):
                 db.execute(f"DELETE FROM {t} WHERE ts < ?", (cutoff,))
             db.execute("DELETE FROM outages WHERE end_ts IS NOT NULL AND end_ts < ?", (cutoff,))
             db.commit()
@@ -583,6 +592,7 @@ def run_speedtest(cfg, db):
     method = pick_method(cfg)
     fn = {"ookla": run_ookla, "speedtest-cli": run_speedtest_cli, "cloudflare": run_cloudflare}[method]
     ts = time.time()
+    SPEEDTEST_RUNNING.set()
     try:
         r = fn(cfg)
         db.execute("INSERT INTO speedtests VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -603,6 +613,8 @@ def run_speedtest(cfg, db):
                    (ts, method, err))
         log(f"Speed test FAILED ({method}): {err}")
         res = (False, err, method)
+    finally:
+        SPEEDTEST_RUNNING.clear()
     db.commit()
     return res
 
@@ -627,6 +639,78 @@ def speed_loop(cfg):
             log(f"report refresh failed: {e}")
         wait = max(cfg.speed_every, backoff) if ok is None else cfg.speed_every
         STOP.wait(max(30.0, wait - (time.time() - start)))
+
+
+# --------------------------------------------------------------------------- quick checks
+
+def quick_check(url, timeout=30.0):
+    """Time one small download (default 5 MB). Returns (mbps, bytes, secs).
+
+    Measured from the first byte received to the last, so connection setup isn't
+    counted. A download this small under-reads very fast lines, but it reliably
+    shows when the connection has become slow."""
+    u = urllib.parse.urlsplit(url)
+    Conn = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
+    conn = Conn(u.netloc, timeout=timeout)
+    try:
+        conn.request("GET", u.path + ("?" + u.query if u.query else ""), headers=CF_HDRS)
+        resp = conn.getresponse()
+        if resp.status == 429:
+            raise RateLimited(f"{u.netloc} says too many requests")
+        if resp.status != 200:
+            raise RuntimeError(f"{u.netloc} returned HTTP {resp.status}")
+        t0 = time.perf_counter()
+        first_t, first_len, got = None, 0, 0
+        while True:
+            chunk = resp.read(64 * 1024)
+            if not chunk:
+                break
+            if first_t is None:
+                first_t, first_len = time.perf_counter(), len(chunk)
+            got += len(chunk)
+            if time.perf_counter() - t0 > timeout:
+                break
+        end = time.perf_counter()
+    finally:
+        conn.close()
+    if got < 100_000 or first_t is None:
+        raise RuntimeError("almost no data received")
+    secs = max(end - first_t, 1e-3)
+    return (got - first_len) * 8 / secs / 1e6, got, end - t0
+
+
+def run_quick_check(cfg, db):
+    """Run and record one quick check. Returns (status, mbps): 1 ok, 0 failed, -1 rate-limited."""
+    ts = time.time()
+    try:
+        mbps, nbytes, secs = quick_check(cfg.quick_url)
+        db.execute("INSERT INTO quick_checks VALUES (?,?,?,?,?,?)", (ts, 1, mbps, nbytes, secs, None))
+        res = (1, mbps)
+    except RateLimited as e:
+        db.execute("INSERT INTO quick_checks VALUES (?,?,?,?,?,?)", (ts, -1, None, None, None, str(e)))
+        log(f"Quick check skipped: {e} - pausing quick checks for an hour")
+        res = (-1, None)
+    except Exception as e:  # noqa
+        err = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:200]
+        db.execute("INSERT INTO quick_checks VALUES (?,?,?,?,?,?)", (ts, 0, None, None, None, err))
+        res = (0, None)
+    db.commit()
+    return res
+
+
+def quick_loop(cfg):
+    if cfg.quick_every <= 0 or not cfg.quick_url:
+        return
+    db = connect(cfg)
+    STOP.wait(90)  # start a little after the first speed test
+    pause_until = 0.0
+    while not STOP.is_set():
+        start = time.time()
+        if start >= pause_until and not SPEEDTEST_RUNNING.is_set():
+            status, _ = run_quick_check(cfg, db)
+            if status == -1:
+                pause_until = time.time() + 3600
+        STOP.wait(max(5.0, cfg.quick_every - (time.time() - start)))
 
 
 # --------------------------------------------------------------------------- helpers
@@ -678,6 +762,8 @@ def summarize(db, t0, t1):
                      "server, isp, error FROM speedtests WHERE ts>=? AND ts<? ORDER BY ts",
                      (t0, t1)).fetchall()
     okst = [s for s in sts if s[2] == 1]
+    quick = db.execute("SELECT ts, ok, mbps FROM quick_checks WHERE ts>=? AND ts<? ORDER BY ts",
+                       (t0, t1)).fetchall()
     pk = db.execute("SELECT COUNT(*), SUM(ok) FROM pings WHERE role='internet' AND ts>=? AND ts<?",
                     (t0, t1)).fetchone()
     # DNS success per path, only counting moments when the connection itself was up
@@ -694,7 +780,7 @@ def summarize(db, t0, t1):
     return dict(rounds=rounds, segs=segs, monitored=monitored, down=down, local_dns=local_dns,
                 outages=outs, conn_outs=[o for o in outs if o[2] in CONN_KINDS],
                 dns_outs=[o for o in outs if o[2] in DNS_KINDS], dns=dns,
-                speedtests=sts, ok_tests=okst,
+                speedtests=sts, ok_tests=okst, quick=quick,
                 ping_total=pk[0] or 0, ping_lost=(pk[0] or 0) - (pk[1] or 0))
 
 
@@ -739,6 +825,10 @@ def cmd_status(cfg):
             print(f"  speed tests: {len(s['ok_tests'])} ok, {n_fail} failed, {n_skip} skipped (rate limit); "
                   f"download avg {statistics.mean(d):.1f} (min {min(d):.1f}) Mbps, "
                   f"upload avg {statistics.mean(u):.1f} (min {min(u):.1f}) Mbps")
+        q = [x[2] for x in s["quick"] if x[1] == 1]
+        if q:
+            print(f"  quick checks (5 MB every {cfg.quick_every / 60:g} min): {len(q)} ok, "
+                  f"median {statistics.median(q):.0f} Mbps, lowest {min(q):.0f} Mbps")
     if s and s["outages"]:
         print("\nRecent problems:")
         for st, e, k in s["outages"][-10:]:
@@ -749,7 +839,7 @@ def cmd_status(cfg):
 
 COL = {"up": "#2e9e5b", "internet": "#d64545", "router": "#e8902a", "none": "#e4e4e4",
        "dns_home": "#8e44ad", "dns_all": "#4a235a", "dns_local": "#9fb3c8",
-       "down": "#2f6fd6", "upload": "#8a4fd1", "grid": "#e9e9e9", "text": "#444"}
+       "down": "#2f6fd6", "upload": "#8a4fd1", "quick": "#9aa5b1", "grid": "#e9e9e9", "text": "#444"}
 PATH_COL = {"home": "#8e44ad", "public": "#2f6fd6", "system": "#7a7a7a"}
 
 
@@ -914,10 +1004,18 @@ def build_report(cfg, days, out_path, quiet=False):
     has_dns = bool(dms)
 
     okst = s["ok_tests"]
+    qb = {}
+    for ts_, ok_, mbps_ in s["quick"]:
+        if ok_ == 1:
+            qb.setdefault(int(ts_ // bucket) * bucket, []).append(mbps_)
+    quick_pts = [(b + bucket / 2, statistics.median(v)) for b, v in sorted(qb.items())]
     speed_series = [
         ("Download Mbps", COL["down"], [(t[0], t[3]) for t in okst], True),
         ("Upload Mbps", COL["upload"], [(t[0], t[4]) for t in okst], True),
     ]
+    if quick_pts:
+        speed_series.append(("Quick check Mbps (small download)", COL["quick"], quick_pts, False))
+    qv = [x[2] for x in s["quick"] if x[1] == 1]
     fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if t[2] == 0]
 
     up_pct = 100 * (1 - s["down"] / s["monitored"]) if s["monitored"] else 0
@@ -944,6 +1042,9 @@ def build_report(cfg, days, out_path, quiet=False):
         ("Upload", f"{statistics.mean(ul):.0f} Mbps" if ul else "–",
          f"min {min(ul):.0f} · max {max(ul):.0f}" if ul else ""),
     ]
+    if qv:
+        cards.append(("Quick checks", f"{statistics.median(qv):.0f} Mbps",
+                      f"median of {len(qv):,} · lowest {min(qv):.0f}"))
     cards_html = "".join(f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div>'
                          f'<div class="s">{html.escape(sub)}</div></div>' for k, v, sub in cards)
 
@@ -1009,7 +1110,9 @@ th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .sk
 {dns_section}
 <h2>Speed tests</h2>
 <div class="panel">{svg_line_chart(speed_series, t0, t1, "Mbps", bars=fail_bars)}
-<p class="note">Red bars = speed test failed (the reason is in the speed test log below).</p></div>
+<p class="note">Dots = full speed tests. Grey line = quick checks (a small download every
+{cfg.quick_every / 60:g} min) – these read lower than full tests on fast lines, so watch for dips rather
+than the exact number. Red bars = speed test failed (the reason is in the speed test log below).</p></div>
 
 <h2>Latency &amp; packet loss</h2>
 <div class="panel">{svg_line_chart(lat_series, t0, t1, "ms", bars=loss_bars, ymax=lat_cap)}
@@ -1074,6 +1177,7 @@ def main():
         connect(cfg).close()  # create the database once, before the threads start
         th = threading.Thread(target=speed_loop, args=(cfg,), daemon=True)
         th.start()
+        threading.Thread(target=quick_loop, args=(cfg,), daemon=True).start()
         ping_loop(cfg)
         log("netwatch stopped.")
 

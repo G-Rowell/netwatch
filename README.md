@@ -6,7 +6,8 @@ netwatch runs in the background on a Linux PC that's plugged into the router by 
    - **when** the internet dropped and for how long, to the second
    - **where** the fault was: *router/modem not answering* (home side) vs *router fine but no internet* (ISP / line side)
 2. **DNS checks, every 5 seconds.** DNS is how devices turn names like google.com into addresses. When it fails, websites and apps stop loading even though the connection is fine, so to the family it looks exactly like a dropout. netwatch looks up a name three ways (the house's own DNS, public DNS, and this PC's normal lookup) to pinpoint which one is failing.
-3. **Speed tests, every hour.** It records download, upload and ping, and it also records failed tests.
+3. **Quick speed checks, every 5 minutes.** A small 5 MB download, timed. It reads lower than a full speed test on fast lines, but it catches the connection becoming slow while it's still technically up.
+4. **Speed tests, every hour.** It records download, upload and ping, and it also records failed tests.
 
 It builds a single-page **report** (`data/report.html`) with a day-by-day dropout timeline, speed and latency charts, and logs. It also writes **CSV files** you can send to the ISP.
 
@@ -70,6 +71,7 @@ After editing, restart: `sudo systemctl restart netwatch`
   - `cloudflare`: built-in, nothing to install. Cloudflare may rate-limit automated tests
     (failed tests showing HTTP 429); if that keeps happening, install Ookla. Single-stream, so on very fast plans (500 Mbps+) it may read a little low.
   - `auto` (default): uses the first one available, in that order.
+- `quick_check_minutes` / `quick_check_url`: the small timed download between speed tests (default 5 MB every 5 minutes, about 1.5 GB a day). If Cloudflare ever rate-limits it, netwatch pauses quick checks for an hour.
 - `keep_days`: raw data retention (default 180 days).
 
 ## Files
