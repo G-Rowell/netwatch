@@ -1,0 +1,6 @@
+# netwatch's local data: database, generated report and CSVs.
+# Contains details of the monitored network - never commit it.
+data/
+
+__pycache__/
+*.pyc
