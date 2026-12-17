@@ -1,0 +1,86 @@
+# netwatch: catch internet dropouts and log speed
+
+netwatch runs in the background on a Linux PC that's plugged into the router by Ethernet. It does two jobs:
+
+1. **Dropout detection, every 5 seconds.** It pings the router *and* three public servers (Cloudflare, Google, Quad9). That tells you two things:
+   - **when** the internet dropped and for how long, to the second
+   - **where** the fault was: *router/modem not answering* (home side) vs *router fine but no internet* (ISP / line side)
+2. **Speed tests, every 30 minutes.** It records download, upload and ping, and it also records failed tests.
+
+It builds a single-page **report** (`data/report.html`) with a day-by-day dropout timeline, speed and latency charts, and logs. It also writes **CSV files** you can send to the ISP.
+
+Everything uses the Python standard library. There's nothing to `pip install`.
+
+---
+
+## Install (about 2 minutes)
+
+```bash
+# 1. Copy the netwatch folder to the PC, e.g. into your home folder, then:
+cd ~/netwatch
+chmod +x install.sh uninstall.sh netwatch.py
+
+# 2. Install as a service (starts now and on every boot)
+sudo ./install.sh
+#    ...or, recommended: also install Ookla's official speed test program
+#    (a single file downloaded from install.speedtest.net into /usr/local/bin):
+sudo ./install.sh --ookla
+```
+
+**Stop the PC from sleeping**, or it can't monitor anything:
+
+```bash
+sudo systemctl mask sleep.target suspend.target hibernate.target hybrid-sleep.target
+```
+
+## Daily use
+
+| What | Command |
+|---|---|
+| Quick summary | `python3 netwatch.py status` |
+| Open the report | `xdg-open data/report.html` (refreshes itself after every speed test) |
+| Report for the last 30 days | `python3 netwatch.py report --days 30` |
+| Run a speed test now | `python3 netwatch.py speedtest` |
+| Live log | `journalctl -u netwatch -f` |
+| Stop / start | `sudo systemctl stop netwatch` / `sudo systemctl start netwatch` |
+| Remove | `sudo ./uninstall.sh` (keeps your data) |
+
+## Reading the results
+
+- **Red blocks (Internet down, router OK):** the PC could reach the modem/router, but nothing past it. That points to the ISP, the line, or the modem's connection to the ISP. This is the evidence to send the ISP.
+- **Orange blocks (Router/modem not answering):** the PC couldn't even reach the router. Look at the router (rebooting, overheating, firmware), the Ethernet cable/port, or this PC.
+- **Grey:** not monitored (PC off or asleep). It's *not* counted as downtime.
+- **Speed dips at the same time every evening** usually mean congestion (ISP or local area), not dropouts.
+- **Wired is clean but people still complain:** this PC is on Ethernet, so it doesn't see Wi-Fi problems. If the report shows no dropouts while people on Wi-Fi are losing connection, the problem is the Wi-Fi (router placement, interference, needs a mesh/extender) rather than the internet service.
+
+## Settings (`config.ini`)
+
+After editing, restart: `sudo systemctl restart netwatch`
+
+- `ping_interval_seconds`: how often to check (default 5).
+- `outage_after_failed_rounds`: how many failed checks in a row count as a dropout (default 2, i.e. 10 seconds).
+- `speedtest_interval_minutes`: default 30. **Each test downloads/uploads a lot of data (roughly 100–500 MB on fast plans).** On a capped or mobile/satellite plan, set it to 120 or more. 30-minute tests on a 100 Mbps plan can add up to a few hundred GB a month.
+- `speedtest_method`:
+  - `ookla`: Speedtest.net's official CLI. Most accurate, and it's what ISPs recognise.
+  - `speedtest-cli`: the older Python client (`sudo apt install speedtest-cli`).
+  - `cloudflare`: built-in, nothing to install. Cloudflare may rate-limit automated tests
+    (failed tests showing HTTP 429); if that keeps happening, install Ookla. Single-stream, so on very fast plans (500 Mbps+) it may read a little low.
+  - `auto` (default): uses the first one available, in that order.
+- `keep_days`: raw data retention (default 180 days).
+
+## Files
+
+```
+netwatch.py      the program (monitor, status, report, speedtest)
+config.ini       settings
+install.sh       sets up the systemd service
+uninstall.sh     removes the service
+data/            database, report.html, outages.csv, speedtests.csv
+```
+
+## Viewing the report from another computer (optional)
+
+```bash
+cd ~/netwatch/data && python3 -m http.server 8080
+# then browse to http://<that-PC's-IP>:8080/report.html from another device on the home network
+```
