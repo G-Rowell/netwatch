@@ -10,10 +10,12 @@ netwatch - catch internet dropouts and log speed over time.
 Only needs Python 3.8+ and the standard `ping` / `ip` commands.
 """
 import argparse
+import base64
 import concurrent.futures as cf
 import configparser
 import csv
 import datetime as dt
+import hashlib
 import html
 import http.client
 import json
@@ -59,6 +61,11 @@ DEFAULTS = {
     "trigger_max_per_day": "8",
     "trigger_slow_percent": "40",
     "trigger_loss_percent": "5",
+    "modem_check": "auto",
+    "modem_address": "auto",
+    "modem_username": "",
+    "modem_password": "",
+    "modem_check_seconds": "60",
 }
 
 STOP = threading.Event()
@@ -72,6 +79,7 @@ SETTLE_AFTER_TEST = 180  # ignore triggers this long after a full test (its own 
 SPEED_START_DELAY = 60   # first speed test this long after starting
 WATCH_START_DELAY = 90   # first quick check this long after starting
 QUICK_SKIP_BYTES = 1_000_000  # quick check speed is timed after the first 1 MB
+MODEM_START_DELAY = 10   # first modem reading this long after starting
 
 # Connection problems (counted as "internet not usable" for the house)
 CONN_KINDS = ("internet", "router")
@@ -84,7 +92,12 @@ KIND_LABEL = {
     "dns_home": "Home DNS failing (router/ISP DNS)",
     "dns_all": "DNS failing everywhere",
     "dns_local": "This PC's DNS only (not the house)",
+    "radio_5g": "5G dropped (on 4G only)",
+    "modem_reboot": "Modem restarted",
+    "cell_change": "Modem changed cell tower",
 }
+RADIO_KINDS = ("radio_5g", "modem_reboot", "cell_change")
+INSTANT_KINDS = ("modem_reboot", "cell_change")  # single moments, not periods
 TAILSCALE_DNS = ("100.100.100.100", "fd7a:115c:a1e0::53")
 
 
@@ -131,6 +144,13 @@ class Config:
         self.trigger_max = max(0, c.getint("trigger_max_per_day"))
         self.trigger_slow_pct = c.getfloat("trigger_slow_percent")
         self.trigger_loss_pct = c.getfloat("trigger_loss_percent")
+        self.modem_check = c.get("modem_check").strip().lower()
+        self.modem_address = c.get("modem_address").strip()
+        self.modem_username = c.get("modem_username").strip()
+        self.modem_password = c.get("modem_password")
+        self.modem_every = max(15.0, c.getfloat("modem_check_seconds"))
+        self.modem_enabled = (self.modem_check != "off" and bool(self.modem_username)
+                              and bool(self.modem_password))
         os.makedirs(self.data_dir, exist_ok=True)
         self.db_path = os.path.join(self.data_dir, "netwatch.sqlite")
 
@@ -154,6 +174,11 @@ CREATE INDEX IF NOT EXISTS speedtests_ts ON speedtests(ts);
 CREATE TABLE IF NOT EXISTS quick_checks (ts REAL, ok INTEGER, mbps REAL, bytes INTEGER, secs REAL,
     error TEXT);
 CREATE INDEX IF NOT EXISTS quick_checks_ts ON quick_checks(ts);
+CREATE TABLE IF NOT EXISTS radio (ts REAL, ok INTEGER, uptime REAL, lte_rsrp REAL, lte_snr REAL,
+    lte_rsrq REAL, lte_pci TEXT, lte_cell TEXT, lte_band TEXT, nr_up INTEGER, nr_rsrp REAL, nr_snr REAL,
+    nr_pci TEXT, nr_band TEXT, error TEXT);
+CREATE INDEX IF NOT EXISTS radio_ts ON radio(ts);
+CREATE TABLE IF NOT EXISTS modem_raw (ts REAL, endpoint TEXT, body TEXT);
 """
 
 
@@ -167,6 +192,9 @@ def connect(cfg):
                        "from this connection' WHERE ok=0 AND (error LIKE '%Limit reached%' "
                        "OR error LIKE '%Too many requests%' OR error LIKE '%HTTP 429%')")
             db.commit()
+            if "detail" not in [r[1] for r in db.execute("PRAGMA table_info(outages)")]:
+                db.execute("ALTER TABLE outages ADD COLUMN detail TEXT")
+                db.commit()
             if "trigger" not in [r[1] for r in db.execute("PRAGMA table_info(speedtests)")]:
                 db.execute("ALTER TABLE speedtests ADD COLUMN trigger TEXT")
                 db.commit()
@@ -296,7 +324,7 @@ def classify_dns(sys_ok, home_ok, public_ok):
 
 class OutageTracker:
     """Turns per-round results into outage rows (after N bad rounds in a row)."""
-    PRIORITY = {"router": 3, "internet": 2, "dns_all": 3, "dns_home": 2, "dns_local": 1}
+    PRIORITY = {"router": 3, "internet": 2, "dns_all": 3, "dns_home": 2, "dns_local": 1, "radio_5g": 1}
 
     def __init__(self, db, threshold):
         self.db, self.threshold = db, threshold
@@ -439,7 +467,7 @@ def ping_loop(cfg):
 
         if ts - last_prune > 86400 and cfg.keep_days > 0:
             cutoff = ts - cfg.keep_days * 86400
-            for t in ("pings", "rounds", "speedtests", "dns_checks", "quick_checks"):
+            for t in ("pings", "rounds", "speedtests", "dns_checks", "quick_checks", "radio", "modem_raw"):
                 db.execute(f"DELETE FROM {t} WHERE ts < ?", (cutoff,))
             db.execute("DELETE FROM outages WHERE end_ts IS NOT NULL AND end_ts < ?", (cutoff,))
             db.commit()
@@ -875,6 +903,296 @@ def watch_loop(cfg):
         STOP.wait(max(min(5.0, WATCH_TICK), WATCH_TICK - (time.time() - start)))
 
 
+# --------------------------------------------------------------------------- modem (Nokia FastMile)
+#
+# Reads the radio status of a Nokia FastMile 5G gateway the same way its own web
+# page does. Read-only: it never changes a setting. The login replicates the web
+# app's (login_web_app.cgi): fetch a nonce, then send SHA-256 hashes - the
+# password itself is never sent. Checked against the gateway's own JavaScript.
+
+class ModemLoginFailed(RuntimeError):
+    """The modem refused the username/password."""
+
+
+def _b64url_escape(s):  # the web app's variant: + -> -, / -> _, = -> .
+    return s.replace("+", "-").replace("/", "_").replace("=", ".")
+
+
+def _sha256b64(a, b):
+    return base64.b64encode(hashlib.sha256(f"{a}:{b}".encode("utf-8")).digest()).decode()
+
+
+def fastmile_login_body(user, pw, nonce, random_key, enckey_b64, enciv_b64):
+    sha256url = lambda a, b: _b64url_escape(_sha256b64(a, b))
+    return ("userhash=" + sha256url(user, nonce) + "&RandomKeyhash=" + sha256url(random_key, nonce)
+            + "&response=" + sha256url(_sha256b64(user, pw), nonce)
+            + "&nonce=" + _b64url_escape(nonce)
+            + "&enckey=" + _b64url_escape(enckey_b64) + "&enciv=" + _b64url_escape(enciv_b64))
+
+
+class FastMile:
+    RADIO = "fastmile_radio_status_web_app.cgi"
+    STATS = "fastmile_statistics_status_web_app.cgi"
+    DASH = "dashboard_device_info_status_web_app.cgi"
+    MIN_RELOGIN = 120  # never log in more often than this (protects against lockouts)
+
+    def __init__(self, host, user, pw, timeout=10):
+        self.host, self.user, self.pw, self.timeout = host, user, pw, timeout
+        self.cookies, self.logged_in, self.last_login = {}, False, 0.0
+
+    def _request(self, method, path, body=None):
+        conn = http.client.HTTPConnection(self.host, timeout=self.timeout)
+        try:
+            hdrs = {"User-Agent": CF_HDRS["User-Agent"], "Accept": "application/json, text/plain, */*"}
+            if self.cookies:
+                hdrs["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
+            if body is not None:
+                hdrs["Content-Type"] = "application/x-www-form-urlencoded"
+            conn.request(method, "/" + path, body=body, headers=hdrs)
+            resp = conn.getresponse()
+            data = resp.read()
+            for h in resp.msg.get_all("Set-Cookie") or []:
+                for part in h.split(";"):
+                    if "=" not in part:
+                        continue
+                    k, v = (x.strip() for x in part.split("=", 1))
+                    if k.lower() in ("expires", "path", "domain", "max-age", "samesite"):
+                        continue
+                    if v in ("", "deleted"):
+                        self.cookies.pop(k, None)
+                    else:
+                        self.cookies[k] = v
+            return resp.status, data.decode("utf-8", "replace")
+        finally:
+            conn.close()
+
+    def login(self):
+        if time.time() - self.last_login < self.MIN_RELOGIN:
+            raise RuntimeError("modem session ended again within 2 minutes - waiting before logging in")
+        self.last_login = time.time()
+        self.cookies.clear()
+        self.logged_in = False
+        st, txt = self._request("GET", "login_web_app.cgi?nonce")
+        try:
+            n = json.loads(txt)
+        except ValueError:
+            raise RuntimeError(f"unexpected reply to the login nonce request (HTTP {st})")
+        if not n.get("nonce"):
+            raise RuntimeError("modem gave no login nonce")
+        rnd = lambda: base64.b64encode(os.urandom(16)).decode()
+        body = fastmile_login_body(self.user, self.pw, n["nonce"], n.get("randomKey", ""), rnd(), rnd())
+        st, txt = self._request("POST", "login_web_app.cgi", body)
+        try:
+            r = json.loads(txt)
+        except ValueError:
+            raise RuntimeError(f"unexpected reply to login (HTTP {st})")
+        if r.get("result") != 0:
+            raise ModemLoginFailed(r.get("error_msg") or
+                                   f"username/password refused (failed attempts so far: {r.get('failurecount', '?')})")
+        if r.get("sid") and "sid" not in self.cookies:
+            self.cookies["sid"] = str(r["sid"])
+        self.logged_in = True
+
+    def get_json(self, path):
+        if not self.logged_in:
+            self.login()
+        st, txt = self._request("GET", path)
+        if st in (301, 302, 401, 403):  # session expired -> log in again (rate-limited)
+            self.logged_in = False
+            self.login()
+            st, txt = self._request("GET", path)
+        if st != 200:
+            raise RuntimeError(f"{path} returned HTTP {st}")
+        try:
+            return json.loads(txt)
+        except ValueError:
+            raise RuntimeError(f"{path} didn't return data")
+
+    def logout(self):
+        if self.logged_in:
+            try:
+                self._request("GET", "login_web_app.cgi?out")
+            except Exception:  # noqa
+                pass
+        self.logged_in = False
+
+
+def _num(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x
+
+
+def _first_stat(d, key):
+    v = d.get(key)
+    if isinstance(v, list) and v and isinstance(v[0], dict):
+        return v[0].get("stat", v[0])
+    return {}
+
+
+def _walk_dicts(o):
+    if isinstance(o, dict):
+        yield o
+        for v in o.values():
+            yield from _walk_dicts(v)
+    elif isinstance(o, list):
+        for v in o:
+            yield from _walk_dicts(v)
+
+
+def parse_fastmile(radio, stats=None, dash=None):
+    """Pull the readings out of the gateway's status pages (layouts seen on a 5G-24W-A)."""
+    lte, nr = _first_stat(radio, "cell_LTE_stats_cfg"), _first_stat(radio, "cell_5G_stats_cfg")
+    r = dict(lte_rsrp=_num(lte.get("RSRPCurrent")), lte_snr=_num(lte.get("SNRCurrent")),
+             lte_rsrq=_num(lte.get("RSRQCurrent")), lte_pci=lte.get("PCI"), lte_cell=lte.get("Cellid"),
+             lte_band=lte.get("Band"), nr_rsrp=_num(nr.get("RSRPCurrent")), nr_snr=_num(nr.get("SNRCurrent")),
+             nr_pci=nr.get("PCI"), nr_band=nr.get("Band"), uptime=None)
+    # The statistics page has band and RSRQ; match its sections to 4G/5G by PCI
+    for d in _walk_dicts(stats or {}):
+        if "PCI" not in d and "RSRQCurrent" not in d and "Band" not in d:
+            continue
+        is_lte = (str(d.get("PCI")) == str(r["lte_pci"]) and r["lte_pci"] is not None) or "RSRQCurrent" in d \
+            or "Cellid" in d
+        is_nr = str(d.get("PCI")) == str(r["nr_pci"]) and r["nr_pci"] is not None and not is_lte
+        tgt = "lte" if is_lte else "nr" if is_nr else None
+        if not tgt:
+            continue
+        for key, field in (("Band", "band"), ("RSRQCurrent", "rsrq"), ("Cellid", "cell")):
+            if d.get(key) not in (None, "") and r.get(f"{tgt}_{field}") in (None, ""):
+                r[f"{tgt}_{field}"] = _num(d[key]) if field == "rsrq" else d[key]
+    link5 = None
+    if dash:
+        st = (dash.get("device_app_status") or [{}])[0]
+        r["uptime"] = _num(st.get("UpTime"))
+        ls = (dash.get("link_status_5G") or [{}])[0].get("linkStatus")
+        link5 = _num(ls)
+        if r["nr_rsrp"] is None and link5 is not None:
+            r["nr_rsrp"] = link5
+    rsrp = r["nr_rsrp"]
+    r["nr_up"] = int(rsrp is not None and -140 < rsrp < -30 and (dash is None or link5 is not None))
+    for k in ("lte_pci", "nr_pci", "lte_band", "nr_band", "lte_cell"):
+        r[k] = None if r[k] in (None, "") else str(r[k])
+    return r
+
+
+def _strip_private(endpoint, data):
+    """Keep only radio/link fields from raw snapshots (no device list, serial numbers, APN logins)."""
+    if endpoint == FastMile.DASH:
+        keep = {k: data.get(k) for k in ("link_status_5G", "link_status_LTE")}
+        keep["UpTime"] = ((data.get("device_app_status") or [{}])[0]).get("UpTime")
+        return keep
+    if endpoint == FastMile.RADIO:
+        return {k: v for k, v in data.items() if k != "apn_cfg"}
+    return data
+
+
+def _shape(o):
+    if isinstance(o, dict):
+        return "{" + ",".join(f"{k}:{_shape(v)}" for k, v in sorted(o.items())) + "}"
+    if isinstance(o, list):
+        return "[" + ",".join(_shape(v) for v in o[:3]) + "]"
+    return ""
+
+
+def modem_loop(cfg):
+    if not cfg.modem_enabled:
+        if cfg.modem_check == "on":
+            log("Modem readings: set modem_username and modem_password in config.local.ini to enable")
+        return
+    db = connect(cfg)
+    STOP.wait(MODEM_START_DELAY)
+    host = cfg.modem_address if cfg.modem_address.lower() != "auto" else (detect_gateway() or "192.168.1.1")
+    fm = FastMile(host, cfg.modem_username, cfg.modem_password)
+    tr5 = OutageTracker(db, 2)
+    prev, prev_ts, blocked_until, last_err, raw_at, raw_shape = None, None, 0.0, None, {}, {}
+    log(f"Modem readings: reading {host} every {cfg.modem_every:g}s as '{cfg.modem_username}'")
+    while not STOP.is_set():
+        start = time.time()
+        if prev_ts and start - prev_ts > max(cfg.modem_every * 3, 180):
+            tr5.close(prev_ts)  # don't let a 5G-down period span a gap in readings
+        if start >= blocked_until:
+            try:
+                radio = fm.get_json(FastMile.RADIO)
+                pages = {FastMile.RADIO: radio}
+                for ep in (FastMile.STATS, FastMile.DASH):
+                    try:
+                        pages[ep] = fm.get_json(ep)
+                    except ModemLoginFailed:
+                        raise
+                    except Exception:  # noqa - extra pages are optional
+                        pages[ep] = None
+                r = parse_fastmile(radio, pages[FastMile.STATS], pages[FastMile.DASH])
+                ts = time.time()
+                db.execute("INSERT INTO radio (ts, ok, uptime, lte_rsrp, lte_snr, lte_rsrq, lte_pci, lte_cell, "
+                           "lte_band, nr_up, nr_rsrp, nr_snr, nr_pci, nr_band) VALUES "
+                           "(?,1,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (ts, r["uptime"], r["lte_rsrp"], r["lte_snr"], r["lte_rsrq"], r["lte_pci"],
+                            r["lte_cell"], r["lte_band"], r["nr_up"], r["nr_rsrp"], r["nr_snr"], r["nr_pci"],
+                            r["nr_band"]))
+                # raw snapshots: first time, hourly, and whenever a page's layout changes
+                for ep, data in pages.items():
+                    if data is None:
+                        continue
+                    shape = _shape(data)
+                    if ts - raw_at.get(ep, 0) > 3600 or shape != raw_shape.get(ep):
+                        db.execute("INSERT INTO modem_raw VALUES (?,?,?)",
+                                   (ts, ep, json.dumps(_strip_private(ep, data))))
+                        raw_at[ep], raw_shape[ep] = ts, shape
+                # events
+                if r["uptime"]:
+                    boot = ts - r["uptime"]
+                    if not db.execute("SELECT 1 FROM outages WHERE kind='modem_reboot' AND ABS(start_ts-?) < 300",
+                                      (boot,)).fetchone():
+                        db.execute("INSERT INTO outages (start_ts, end_ts, kind, detail) VALUES (?,?,?,?)",
+                                   (boot, boot, "modem_reboot", f"up {fmt_dur(r['uptime'])} when first seen"
+                                    if prev is None else "noticed by netwatch"))
+                        if prev is not None:
+                            log(f"Modem restarted at {fmt_ts(boot)}")
+                if prev is not None:
+                    changes = []
+                    if r["lte_cell"] != prev["lte_cell"] or r["lte_pci"] != prev["lte_pci"]:
+                        changes.append(f"4G {prev['lte_cell'] or '?'}/{prev['lte_pci']} → "
+                                       f"{r['lte_cell'] or '?'}/{r['lte_pci']}")
+                    if r["nr_up"] and prev["nr_up"] and r["nr_pci"] != prev["nr_pci"]:
+                        changes.append(f"5G PCI {prev['nr_pci']} → {r['nr_pci']}")
+                    if changes and r["lte_pci"] is not None and prev["lte_pci"] is not None:
+                        db.execute("INSERT INTO outages (start_ts, end_ts, kind, detail) VALUES (?,?,?,?)",
+                                   (ts, ts, "cell_change", "; ".join(changes)))
+                        log(f"Modem changed cell: {'; '.join(changes)}")
+                lte_ok = r["lte_rsrp"] is not None
+                tr5.update(ts, "radio_5g" if lte_ok and not r["nr_up"] else None)
+                db.commit()
+                if prev is None or last_err:
+                    log(f"Modem readings OK: 4G {r['lte_rsrp']} dBm SNR {r['lte_snr']}, "
+                        f"5G {'up' if r['nr_up'] else 'DOWN'} {r['nr_rsrp']} dBm SNR {r['nr_snr']}")
+                prev, prev_ts, last_err = r, ts, None
+            except ModemLoginFailed as e:
+                blocked_until = time.time() + 6 * 3600
+                msg = (f"Modem login FAILED: {e}. Not trying again for 6 hours so the modem doesn't lock "
+                       "the account - check modem_username / modem_password in config.local.ini, then "
+                       "restart netwatch.")
+                log(msg)
+                db.execute("INSERT INTO radio (ts, ok, error) VALUES (?,0,?)", (time.time(), msg[:300]))
+                db.commit()
+                last_err = msg
+            except Exception as e:  # noqa - modem unreachable, session trouble, odd reply...
+                err = (str(e) if isinstance(e, RuntimeError) else f"{type(e).__name__}: {e}")[:200]
+                db.execute("INSERT INTO radio (ts, ok, error) VALUES (?,0,?)", (time.time(), err))
+                db.commit()
+                if "within 2 minutes" in err:
+                    pass  # just the login rate limit while the real problem continues - already logged
+                elif err != last_err:
+                    log(f"Modem readings failed: {err} (logged once until it changes or recovers)")
+                    last_err = err
+        STOP.wait(max(min(5.0, cfg.modem_every), cfg.modem_every - (time.time() - start)))
+    if prev_ts:
+        tr5.close(prev_ts)
+        db.commit()
+    fm.logout()
+
+
 # --------------------------------------------------------------------------- helpers
 
 def is_extra(why):
@@ -921,7 +1239,7 @@ def summarize(db, t0, t1):
     down = sum(e - s for s, e, st in segs if st in HOUSE_DOWN)
     local_dns = sum(e - s for s, e, st in segs if st == "dns_local")
     outs = db.execute(
-        "SELECT start_ts, COALESCE(end_ts, ?), kind FROM outages "
+        "SELECT start_ts, COALESCE(end_ts, ?), kind, detail FROM outages "
         "WHERE start_ts<? AND COALESCE(end_ts, ?)>=? ORDER BY start_ts",
         (now, t1, now, t0)).fetchall()
     sts = db.execute("SELECT ts, method, ok, down_mbps, up_mbps, ping_ms, jitter_ms, loss_pct, "
@@ -943,7 +1261,12 @@ def summarize(db, t0, t1):
         x["servers"].add(server)
         if ok and ms is not None:
             x["ms"].append(ms)
+    radio = db.execute("SELECT ts, lte_rsrp, lte_snr, lte_rsrq, nr_up, nr_rsrp, nr_snr, lte_band, nr_band, "
+                       "lte_cell, lte_pci, nr_pci FROM radio WHERE ok=1 AND ts>=? AND ts<? ORDER BY ts",
+                       (t0, t1)).fetchall()
+    radio_err = db.execute("SELECT COUNT(*) FROM radio WHERE ok=0 AND ts>=? AND ts<?", (t0, t1)).fetchone()[0]
     return dict(rounds=rounds, segs=segs, monitored=monitored, down=down, local_dns=local_dns,
+                radio=radio, radio_err=radio_err, radio_outs=[o for o in outs if o[2] in RADIO_KINDS],
                 outages=outs, conn_outs=[o for o in outs if o[2] in CONN_KINDS],
                 dns_outs=[o for o in outs if o[2] in DNS_KINDS], dns=dns,
                 speedtests=sts, ok_tests=okst, quick=quick,
@@ -991,6 +1314,15 @@ def cmd_status(cfg):
             print(f"  speed tests: {len(s['ok_tests'])} ok, {n_fail} failed, {n_skip} skipped (rate limit); "
                   f"download avg {statistics.mean(d):.1f} (min {min(d):.1f}) Mbps, "
                   f"upload avg {statistics.mean(u):.1f} (min {min(u):.1f}) Mbps")
+        rad = s["radio"]
+        if rad:
+            up5 = 100 * sum(1 for x in rad if x[4]) / len(rad)
+            med = lambda i: statistics.median([x[i] for x in rad if x[i] is not None] or [0])
+            print(f"  modem radio: 5G connected {up5:.1f}% of {len(rad)} readings; 4G {med(1):.0f} dBm "
+                  f"SNR {med(2):.0f}; 5G {med(5):.0f} dBm SNR {med(6):.0f}; "
+                  f"{sum(1 for o in s['radio_outs'] if o[2] == 'cell_change')} cell changes")
+        elif s["radio_err"]:
+            print(f"  modem radio: {s['radio_err']} failed readings (see: journalctl -u netwatch | grep Modem)")
         q = [x[2] for x in s["quick"] if x[1] == 1]
         if q:
             print(f"  quick checks (5 MB every {cfg.quick_every / 60:g} min): {len(q)} ok, "
@@ -1003,14 +1335,17 @@ def cmd_status(cfg):
             print(f"  {fmt_ts(t[0])}  {res:>14}  {t[11]}")
     if s and s["outages"]:
         print("\nRecent problems:")
-        for st, e, k in s["outages"][-10:]:
-            print(f"  {fmt_ts(st)}  {fmt_dur(e - st):>9}  {KIND_LABEL[k]}")
+        for st, e, k, det in s["outages"][-10:]:
+            length = "" if k in INSTANT_KINDS else fmt_dur(e - st)
+            print(f"  {fmt_ts(st)}  {length:>9}  {KIND_LABEL[k]}" + (f" ({det})" if det else ""))
 
 
 # --------------------------------------------------------------------------- report
 
 COL = {"up": "#2e9e5b", "internet": "#d64545", "router": "#e8902a", "none": "#e4e4e4",
        "dns_home": "#8e44ad", "dns_all": "#4a235a", "dns_local": "#9fb3c8",
+       "radio_5g": "#c99a06", "modem_reboot": "#555555", "cell_change": "#6b8bb5",
+       "lte": "#2f6fd6", "nr": "#c2410c",
        "down": "#2f6fd6", "upload": "#8a4fd1", "quick": "#9aa5b1", "extra": "#e8902a", "grid": "#e9e9e9", "text": "#444"}
 PATH_COL = {"home": "#8e44ad", "public": "#2f6fd6", "system": "#7a7a7a"}
 
@@ -1031,18 +1366,18 @@ def time_ticks(t0, t1):
     return out
 
 
-def svg_line_chart(series, t0, t1, ylabel, height=240, bars=None, ymax=None):
+def svg_line_chart(series, t0, t1, ylabel, height=240, bars=None, ymax=None, ymin=0.0):
     """series: [(name, color, [(ts, y)], dots)]; bars: [(ts_start, ts_end, frac0to1, color)]"""
     W, H, L, R, T, B = 960, height, 56, 12, 14, 28
     pw, ph = W - L - R, H - T - B
     ys = [y for _, _, pts, _ in series for _, y in pts if y is not None]
-    top = ymax or (max(ys) * 1.1 if ys else 1)
-    top = top if top > 0 else 1
+    top = ymax if ymax is not None else (max(ys) * 1.1 if ys else 1)
+    top = top if top > ymin else ymin + 1
     x = lambda t: L + (t - t0) / (t1 - t0) * pw
-    y = lambda v: T + ph - v / top * ph
+    y = lambda v: T + ph - (v - ymin) / (top - ymin) * ph
     o = [f'<svg viewBox="0 0 {W} {H}" class="chart" role="img">']
     for i in range(5):
-        v = top * i / 4
+        v = ymin + (top - ymin) * i / 4
         o.append(f'<line x1="{L}" x2="{W - R}" y1="{y(v):.1f}" y2="{y(v):.1f}" stroke="{COL["grid"]}"/>')
         o.append(f'<text x="{L - 6}" y="{y(v) + 4:.1f}" text-anchor="end" class="ax">{v:.0f}</text>')
     for tt, lab in time_ticks(t0, t1):
@@ -1060,14 +1395,14 @@ def svg_line_chart(series, t0, t1, ylabel, height=240, bars=None, ymax=None):
             if v is None:
                 pen = "M"
                 continue
-            path.append(f"{pen}{x(t):.1f},{y(min(v, top)):.1f}")
+            path.append(f"{pen}{x(t):.1f},{y(max(ymin, min(v, top))):.1f}")
             pen = "L"
         if path and dots != "only":
             o.append(f'<path d="{" ".join(path)}" fill="none" stroke="{color}" stroke-width="1.6"/>')
         if dots:
             for t, v in pts:
                 if v is not None:
-                    o.append(f'<circle cx="{x(t):.1f}" cy="{y(min(v, top)):.1f}" r="2.6" fill="{color}">'
+                    o.append(f'<circle cx="{x(t):.1f}" cy="{y(max(ymin, min(v, top))):.1f}" r="2.6" fill="{color}">'
                              f'<title>{fmt_ts(t)}: {v:.1f}</title></circle>')
     o.append("</svg>")
     leg = " ".join(f'<span><i style="background:{c}"></i>{html.escape(n)}</span>' for n, c, _, _ in series)
@@ -1110,6 +1445,75 @@ def svg_day_timeline(segs, t0, t1):
                      f'stroke="#fff" stroke-opacity="0.6"/>')
     o.append("</svg>")
     return "".join(o)
+
+
+def _rate(kind, v):
+    if v is None:
+        return ""
+    steps = {"rsrp": [(-80, "excellent"), (-90, "good"), (-100, "fair")],
+             "snr": [(20, "excellent"), (13, "good"), (0, "fair")],
+             "rsrq": [(-10, "excellent"), (-15, "fair")]}[kind]
+    for limit, word in steps:
+        if v >= limit:
+            return word
+    return "poor"
+
+
+def build_radio_section(s, t0, t1, bucket):
+    rad = s["radio"]
+    if not rad and not s["radio_err"]:
+        return ""
+    if not rad:
+        return (f"<h2>Modem radio (4G / 5G signal)</h2><div class='panel'><p class='bad'>"
+                f"{s['radio_err']:,} failed attempts to read the modem and no readings yet – check "
+                f"<code>journalctl -u netwatch | grep Modem</code>.</p></div>")
+    rb = {}
+    for row in rad:
+        rb.setdefault(int(row[0] // bucket) * bucket, []).append(row)
+
+    def series(i, name, color, nr=False):
+        pts = []
+        for b, rows in sorted(rb.items()):
+            v = [r[i] for r in rows if r[i] is not None and (not nr or r[4])]
+            pts.append((b + bucket / 2, statistics.median(v) if v else None))
+        return (name, color, pts, False)
+    marks = [(st, e, 1.0, COL["radio_5g"]) for st, e, k, _ in s["radio_outs"] if k == "radio_5g"]
+    marks += [(st - bucket / 4, st + bucket / 4, 1.0, COL[k]) for st, e, k, _ in s["radio_outs"]
+              if k in INSTANT_KINDS]
+    rsrp_chart = svg_line_chart([series(1, "4G signal strength (RSRP)", COL["lte"]),
+                                 series(5, "5G signal strength (RSRP)", COL["nr"], True)],
+                                t0, t1, "dBm", bars=marks, ymin=-125, ymax=-55)
+    snr_chart = svg_line_chart([series(2, "4G quality (SNR)", COL["lte"]),
+                                series(6, "5G quality (SNR)", COL["nr"], True)],
+                               t0, t1, "dB", bars=marks, ymin=-5, ymax=35)
+    last = rad[-1]
+    rows = ""
+    for label, i, kind, nr in (("4G strength (RSRP, dBm)", 1, "rsrp", False), ("4G quality (SNR, dB)", 2, "snr", False),
+                               ("4G quality (RSRQ, dB)", 3, "rsrq", False), ("5G strength (RSRP, dBm)", 5, "rsrp", True),
+                               ("5G quality (SNR, dB)", 6, "snr", True)):
+        v = [r[i] for r in rad if r[i] is not None and (not nr or r[4])]
+        if not v:
+            continue
+        med, worst = statistics.median(v), min(v)
+        now_v = last[i] if (not nr or last[4]) else None
+        rows += (f"<tr><td>{label}</td><td>{'–' if now_v is None else f'{now_v:.0f}'}</td>"
+                 f"<td>{med:.0f} <span class='why'>{_rate(kind, med)}</span></td>"
+                 f"<td>{worst:.0f} <span class='why'>{_rate(kind, worst)}</span></td></tr>")
+    up5 = 100 * sum(1 for x in rad if x[4]) / len(rad)
+    n = lambda k: sum(1 for o in s["radio_outs"] if o[2] == k)
+    bands = ", ".join(sorted({f"4G band {x[7]}" for x in rad if x[7]} | {f"5G band n{x[8]}" for x in rad if x[8]}))
+    legend = " ".join(f'<span><i style="background:{COL[k]}"></i>{html.escape(KIND_LABEL[k])}</span>'
+                      for k in RADIO_KINDS)
+    return f"""
+<h2>Modem radio (4G / 5G signal)</h2>
+<div class="panel"><div class="legend">{legend}</div>{rsrp_chart}{snr_chart}
+<table><tr><th>Reading</th><th>Now</th><th>Median</th><th>Worst</th></tr>{rows}</table>
+<p class="note">5G connected {up5:.1f}% of {len(rad):,} readings · {n('radio_5g')} 5G drops ·
+{n('cell_change')} cell changes · {n('modem_reboot')} modem restarts{' · ' + bands if bands else ''}
+{f" · {s['radio_err']:,} failed readings" if s['radio_err'] else ""}.<br>
+Strength (RSRP): better than −80 excellent, −80 to −90 good, −90 to −100 fair. Quality (SNR): above 20
+excellent, 13–20 good, 0–13 fair. This modem's 5G only works on top of a healthy 4G link, so a 4G quality
+dip can take 5G down with it.</p></div>"""
 
 
 def build_report(cfg, days, out_path, quiet=False):
@@ -1195,7 +1599,7 @@ def build_report(cfg, days, out_path, quiet=False):
     fail_bars = [(t[0] - 300, t[0] + 300, 1.0, COL["internet"]) for t in s["speedtests"] if t[2] == 0]
 
     up_pct = 100 * (1 - s["down"] / s["monitored"]) if s["monitored"] else 0
-    longest = max((e - st for st, e, k in s["outages"] if k in HOUSE_DOWN), default=0)
+    longest = max((e - st for st, e, k, _ in s["outages"] if k in HOUSE_DOWN), default=0)
     dl = [t[3] for t in okst]
     ul = [t[4] for t in okst]
     loss_pct = 100 * s["ping_lost"] / s["ping_total"] if s["ping_total"] else 0
@@ -1227,9 +1631,12 @@ def build_report(cfg, days, out_path, quiet=False):
                          f'<div class="s">{html.escape(sub)}</div></div>' for k, v, sub in cards)
 
     out_rows = "".join(
-        f"<tr><td>{fmt_ts(st)}</td><td>{fmt_ts(e, '%H:%M:%S')}</td><td>{fmt_dur(e - st)}</td>"
-        f"<td><span class='tag' style='background:{COL[k]}'>{html.escape(KIND_LABEL[k])}</span></td></tr>"
-        for st, e, k in reversed(s["outages"])) or "<tr><td colspan=4>Nothing recorded 🎉</td></tr>"
+        f"<tr><td>{fmt_ts(st)}</td>"
+        + ("<td>–</td><td>–</td>" if k in INSTANT_KINDS
+           else f"<td>{fmt_ts(e, '%H:%M:%S')}</td><td>{fmt_dur(e - st)}</td>")
+        + f"<td><span class='tag' style='background:{COL[k]}'>{html.escape(KIND_LABEL[k])}</span>"
+        + (f"<div class='why'>{html.escape(det)}</div>" if det else "") + "</td></tr>"
+        for st, e, k, det in reversed(s["outages"])) or "<tr><td colspan=4>Nothing recorded 🎉</td></tr>"
     st_rows = "".join(
         f"<tr><td>{fmt_ts(t[0])}<div class='why{' extra' if is_extra(t[11]) else ''}'>"
         f"{html.escape(t[11] or '')}</div></td>"
@@ -1258,9 +1665,20 @@ websites stop loading even though the line is up. Fix: set the router's DNS to 1
 Failures on <b>this PC's normal lookup</b> only affect this monitoring PC (e.g. Tailscale), not the family.</p>
 </div>""" if has_dns else ""
 
+    radio_section = build_radio_section(s, t0, t1, bucket)
+    rad = s["radio"]
+    if rad:
+        up5 = 100 * sum(1 for x in rad if x[4]) / len(rad)
+        snrs = [x[2] for x in rad if x[2] is not None]
+        n_cells = sum(1 for o in s["radio_outs"] if o[2] == "cell_change")
+        cards.insert(3, ("5G connected", f"{up5:.1f}%",
+                         (f"4G quality median SNR {statistics.median(snrs):.0f} · " if snrs else "")
+                         + f"{n_cells} cell changes"))
+        cards_html = "".join(f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div>'
+                             f'<div class="s">{html.escape(sub)}</div></div>' for k, v, sub in cards)
     gen = dt.datetime.now().strftime("%A %d %B %Y, %H:%M")
     legend = " ".join(f'<span><i style="background:{COL[k]}"></i>{html.escape(lbl)}</span>'
-                     for k, lbl in [("up", "Working")] + list(KIND_LABEL.items()) +
+                     for k, lbl in [("up", "Working")] + [(k, KIND_LABEL[k]) for k in CONN_KINDS + DNS_KINDS] +
                      [("none", "Not monitored (PC off / asleep)")])
     page = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1276,7 +1694,7 @@ h1{{font-size:24px;margin:0}} h2{{font-size:17px;margin:28px 0 6px}} .sub{{color
 .legend i,.dot{{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}}
 table{{border-collapse:collapse;width:100%;font-size:13.5px}} .panel{{overflow-x:auto}} td,th{{text-align:left;padding:5px 8px;border-bottom:1px solid #eee}}
 th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .skip{{color:#888;font-style:italic}}
-.why{{color:#888;font-size:12px}} .why.extra{{color:#c06d0c;font-weight:600}} .tag{{padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
+.why{{color:#888;font-size:12px}} .why.extra{{color:#c06d0c;font-weight:600}} .tag{{display:inline-block;padding:1px 7px;border-radius:9px;font-size:12px;color:#fff}}
 .scroll{{max-height:420px;overflow:auto}} .note{{color:#666;font-size:13px}}
 </style></head><body>
 <h1>Internet connection report</h1>
@@ -1287,6 +1705,7 @@ th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .sk
 <div class="panel"><div class="legend">{legend}</div>
 {svg_day_timeline(s['segs'], t0, t1)}
 <p class="note">Hover (or tap) a coloured block to see exact times.</p></div>
+{radio_section}
 {dns_section}
 <h2>Speed tests</h2>
 <div class="panel">{svg_line_chart(speed_series, t0, t1, "Mbps", bars=fail_bars)}
@@ -1299,7 +1718,7 @@ than the exact number. Red bars = speed test failed (the reason is in the speed 
 <div class="panel">{svg_line_chart(lat_series, t0, t1, "ms", bars=loss_bars, ymax=lat_cap)}
 <p class="note">Lines = median ping per {fmt_dur(bucket)}. Red bars = share of internet pings lost in that period (full height = 100%).</p></div>
 
-<h2>Problem log (dropouts &amp; DNS failures)</h2>
+<h2>Problem log (dropouts, DNS failures &amp; modem events)</h2>
 <div class="panel scroll"><table><tr><th>Started</th><th>Ended</th><th>Length</th><th>What</th></tr>{out_rows}</table></div>
 
 <h2>Speed test log</h2>
@@ -1312,10 +1731,10 @@ than the exact number. Red bars = speed test failed (the reason is in the speed 
     d = os.path.dirname(os.path.abspath(out_path))
     with open(os.path.join(d, "outages.csv"), "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["start", "end", "duration_seconds", "what"])
-        for st, e, k in s["outages"]:
+        w.writerow(["start", "end", "duration_seconds", "what", "detail"])
+        for st, e, k, det in s["outages"]:
             w.writerow([fmt_ts(st, "%Y-%m-%d %H:%M:%S"), fmt_ts(e, "%Y-%m-%d %H:%M:%S"), round(e - st),
-                        KIND_LABEL[k]])
+                        KIND_LABEL[k], det or ""])
     with open(os.path.join(d, "speedtests.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["time", "method", "ok", "download_mbps", "upload_mbps", "ping_ms", "jitter_ms",
@@ -1362,7 +1781,10 @@ def main():
         th = threading.Thread(target=speed_loop, args=(cfg,), daemon=True)
         th.start()
         threading.Thread(target=watch_loop, args=(cfg,), daemon=True).start()
+        modem_th = threading.Thread(target=modem_loop, args=(cfg,), daemon=True)
+        modem_th.start()
         ping_loop(cfg)
+        modem_th.join(15)  # lets it log out of the modem cleanly
         log("netwatch stopped.")
 
 

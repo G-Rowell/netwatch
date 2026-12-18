@@ -6,8 +6,9 @@ netwatch runs in the background on a Linux PC that's plugged into the router by 
    - **when** the internet dropped and for how long, to the second
    - **where** the fault was: *router/modem not answering* (home side) vs *router fine but no internet* (ISP / line side)
 2. **DNS checks, every 5 seconds.** DNS is how devices turn names like google.com into addresses. When it fails, websites and apps stop loading even though the connection is fine, so to the family it looks exactly like a dropout. netwatch looks up a name three ways (the house's own DNS, public DNS, and this PC's normal lookup) to pinpoint which one is failing.
-3. **Quick speed checks, every 5 minutes.** A small 5 MB download, timed. It reads lower than a full speed test on fast lines, but it catches the connection becoming slow while it's still technically up.
+3. **Quick speed checks, every 5 minutes.** A small 5 MB download, timed after its first 1 MB. It uses a single connection, so it won't match a full speed test exactly, but it catches the connection becoming slow while it's still technically up.
 4. **Speed tests, every hour, plus extra ones when something looks wrong.** It records download, upload and ping. When quick checks come back well below normal twice in a row, ping times jump, or packets start getting lost, netwatch runs an extra full test straight away (at most one every 30 minutes and 8 a day), so you get real speed figures during the bad moments. The log shows why each extra test ran.
+5. **Modem radio readings, every minute (Nokia FastMile 5G gateways).** If you give netwatch the modem's login, it reads the modem's status page the same way its web page does (read-only) and records 4G and 5G signal strength and quality, which cell tower it's using, when 5G drops out (leaving 4G only), and when the modem restarts. See *Modem radio readings* below.
 
 It builds a single-page **report** (`data/report.html`) with a day-by-day dropout timeline, speed and latency charts, and logs. It also writes **CSV files** you can send to the ISP.
 
@@ -84,6 +85,24 @@ install.sh       sets up the systemd service
 uninstall.sh     removes the service
 data/            database, report.html, outages.csv, speedtests.csv
 ```
+
+## Modem radio readings (Nokia FastMile)
+
+1. Copy the example file and fill in the modem's web login (the same one you use at http://192.168.1.254):
+   ```bash
+   cp config.local.ini.example config.local.ini
+   chmod 600 config.local.ini
+   nano config.local.ini        # set modem_username and modem_password
+   sudo systemctl restart netwatch
+   journalctl -u netwatch -n 20 --no-pager | grep Modem
+   ```
+2. You should see `Modem readings OK: 4G … 5G …`. The report gains a **Modem radio** section, and modem events (5G drops, cell changes, restarts) appear in the problem log.
+
+How it behaves:
+- **Read-only.** It only reads the status pages; it never changes a setting.
+- **The password is never sent.** Like the modem's own web page, it sends SHA-256 hashes of it combined with a one-time code from the modem.
+- **No lockouts.** If the modem rejects the login, netwatch stops trying for 6 hours and logs a warning, instead of retrying and getting the account locked. Fix the details and restart netwatch to try again.
+- It keeps one session open and logs out when netwatch stops. If you use the modem's web page at the same time, one of you may occasionally be logged out; netwatch just logs back in (at most once every 2 minutes).
 
 ## Settings for just this server: `config.local.ini`
 
