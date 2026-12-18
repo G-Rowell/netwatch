@@ -85,6 +85,10 @@ uninstall.sh     removes the service
 data/            database, report.html, outages.csv, speedtests.csv
 ```
 
+## Settings for just this server: `config.local.ini`
+
+`config.ini` is part of the repository. For this server's own changes, and for anything secret like the modem password, create `config.local.ini` next to it (start from `config.local.ini.example`). Anything in it overrides `config.ini`, and git ignores it, so `git pull` never complains about local changes and secrets never get committed. Keep it private with `chmod 600 config.local.ini`. netwatch warns at startup if other users can read it.
+
 ## Viewing the report from another computer (optional)
 
 ```bash

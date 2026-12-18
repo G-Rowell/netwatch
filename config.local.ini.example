@@ -1,0 +1,11 @@
+# Copy this file to config.local.ini and fill it in. config.local.ini is never committed
+# (see .gitignore) and overrides anything in config.ini, so it's the place for this
+# server's own settings and secrets. Keep it private:  chmod 600 config.local.ini
+[netwatch]
+# Nokia FastMile web login, so netwatch can record the 4G/5G radio readings.
+# Use the same username and password as the modem's web page.
+modem_username =
+modem_password =
+
+# Any other config.ini setting can be overridden here too, e.g.
+# ping_interval_seconds = 4

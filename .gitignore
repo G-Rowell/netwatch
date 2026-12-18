@@ -4,3 +4,6 @@ data/
 
 __pycache__/
 *.pyc
+
+# This server's own settings and secrets (e.g. the modem password)
+config.local.ini

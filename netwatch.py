@@ -33,6 +33,7 @@ import time
 import urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_CONFIG = os.path.join(HERE, "config.ini")
 
 DEFAULTS = {
     "ping_interval_seconds": "5",
@@ -100,8 +101,11 @@ class Config:
     def __init__(self, path):
         cp = configparser.ConfigParser()
         cp["netwatch"] = DEFAULTS
-        if path and os.path.exists(path):
-            cp.read(path)
+        # config.local.ini (next to config.ini, never committed) overrides config.ini:
+        # use it for this server's own settings and secrets such as modem_password.
+        self.local_path = os.path.join(os.path.dirname(os.path.abspath(path or DEFAULT_CONFIG)),
+                                       "config.local.ini")
+        cp.read([p for p in (path, self.local_path) if p and os.path.exists(p)])
         c = cp["netwatch"]
         self.ping_interval = max(1.0, c.getfloat("ping_interval_seconds"))
         self.ping_timeout = max(1.0, c.getfloat("ping_timeout_seconds"))
@@ -1299,7 +1303,7 @@ than the exact number. Red bars = speed test failed (the reason is in the speed 
 def main():
     ap = argparse.ArgumentParser(description="Monitor internet dropouts and speed.")
     ap.add_argument("command", choices=["run", "status", "report", "speedtest"])
-    ap.add_argument("--config", default=os.path.join(HERE, "config.ini"))
+    ap.add_argument("--config", default=DEFAULT_CONFIG)
     ap.add_argument("--days", type=float, help="report: how many days to include")
     ap.add_argument("--out", help="report: output html path")
     a = ap.parse_args()
@@ -1319,6 +1323,9 @@ def main():
         gw = cfg.gateway if cfg.gateway.lower() != "auto" else detect_gateway()
         log(f"netwatch starting. router={gw or 'NOT FOUND'} targets={', '.join(cfg.targets)} "
             f"speedtest={pick_method(cfg)} every {cfg.speed_every / 60:g} min; data in {cfg.data_dir}")
+        if os.path.exists(cfg.local_path) and os.stat(cfg.local_path).st_mode & 0o077:
+            log(f"WARNING: {cfg.local_path} can be read by other users. It may hold passwords - "
+                f"run: chmod 600 {cfg.local_path}")
         if not shutil.which("ping"):
             log("ERROR: 'ping' command not found. Install it: sudo apt install iputils-ping")
             sys.exit(1)
