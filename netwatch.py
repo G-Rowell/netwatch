@@ -386,6 +386,10 @@ def ping_loop(cfg):
                 return system_lookup(name)
             return dns_query(host, name)
         results = list(pool.map(run, jobs))
+        if STOP.is_set():
+            # Shutting down: systemd stops the ping processes too, so this round's
+            # failures would be fake. Don't record it.
+            break
 
         gw_ok, inet_ok = None, 0
         dns_ok = {"system": None, "home": None, "public": None}
