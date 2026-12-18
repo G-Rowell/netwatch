@@ -71,6 +71,7 @@ RECENT_WINDOW = 120      # seconds of recent pings looked at for ping/loss trigg
 SETTLE_AFTER_TEST = 180  # ignore triggers this long after a full test (its own load)
 SPEED_START_DELAY = 60   # first speed test this long after starting
 WATCH_START_DELAY = 90   # first quick check this long after starting
+QUICK_SKIP_BYTES = 1_000_000  # quick check speed is timed after the first 1 MB
 
 # Connection problems (counted as "internet not usable" for the house)
 CONN_KINDS = ("internet", "router")
@@ -721,9 +722,9 @@ def speed_loop(cfg):
 def quick_check(url, timeout=30.0):
     """Time one small download (default 5 MB). Returns (mbps, bytes, secs).
 
-    Measured from the first byte received to the last, so connection setup isn't
-    counted. A download this small under-reads very fast lines, but it reliably
-    shows when the connection has become slow."""
+    Timed from the 1 MB mark to the end. Data that arrived before we started
+    reading sits in the computer's network buffer and would make the start look
+    impossibly fast; skipping the first 1 MB avoids that (and TCP's slow start)."""
     u = urllib.parse.urlsplit(url)
     Conn = http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection
     conn = Conn(u.netloc, timeout=timeout)
@@ -736,6 +737,7 @@ def quick_check(url, timeout=30.0):
             raise RuntimeError(f"{u.netloc} returned HTTP {resp.status}")
         t0 = time.perf_counter()
         first_t, first_len, got = None, 0, 0
+        mark_t, mark_bytes = None, 0
         while True:
             chunk = resp.read(64 * 1024)
             if not chunk:
@@ -743,6 +745,8 @@ def quick_check(url, timeout=30.0):
             if first_t is None:
                 first_t, first_len = time.perf_counter(), len(chunk)
             got += len(chunk)
+            if mark_t is None and got >= QUICK_SKIP_BYTES:
+                mark_t, mark_bytes = time.perf_counter(), got
             if time.perf_counter() - t0 > timeout:
                 break
         end = time.perf_counter()
@@ -750,8 +754,10 @@ def quick_check(url, timeout=30.0):
         conn.close()
     if got < 100_000 or first_t is None:
         raise RuntimeError("almost no data received")
-    secs = max(end - first_t, 1e-3)
-    return (got - first_len) * 8 / secs / 1e6, got, end - t0
+    if mark_t is not None and got - mark_bytes >= 500_000:
+        return (got - mark_bytes) * 8 / max(end - mark_t, 1e-3) / 1e6, got, end - t0
+    # small download: fall back to first byte -> last byte
+    return (got - first_len) * 8 / max(end - first_t, 1e-3) / 1e6, got, end - t0
 
 
 def run_quick_check(cfg, db):
@@ -796,12 +802,19 @@ class Baselines:
         self.quick = statistics.median(q) if len(q) >= 12 else None
 
 
-def check_triggers(cfg, db, base, now, quick_mbps=None):
-    """Return a reason for an extra speed test, or None."""
+def quick_is_slow(cfg, base, mbps):
+    return mbps is not None and bool(base.quick) and mbps < base.quick * cfg.trigger_slow_pct / 100
+
+
+def check_triggers(cfg, db, base, now, quick=None):
+    """Return a reason for an extra speed test, or None.
+    quick = the quick check readings just taken (a slow one is re-checked before it counts)."""
     if SPEEDTEST_RUNNING.is_set() or now - LAST_TEST_END[0] < SETTLE_AFTER_TEST:
         return None  # our own test is (or just was) loading the line
-    if quick_mbps is not None and base.quick and quick_mbps < base.quick * cfg.trigger_slow_pct / 100:
-        return f"quick check slow: {quick_mbps:.0f} Mbps (usually {base.quick:.0f})"
+    if quick and all(quick_is_slow(cfg, base, q) for q in quick):
+        shown = " and ".join(f"{q:.0f}" for q in quick)
+        what = "quick checks slow twice" if len(quick) > 1 else "quick check slow"
+        return f"{what}: {shown} Mbps (usually {base.quick:.0f})"
     # last 2 minutes of the 5-second checks - only while the connection itself is up
     # need most of the window's checks to have happened (scales with ping_interval_seconds)
     need = max(3, int(0.6 * RECENT_WINDOW / cfg.ping_interval))
@@ -833,17 +846,28 @@ def watch_loop(cfg):
     pause_until, next_quick = 0.0, time.time()
     while not STOP.is_set():
         start = time.time()
-        quick_mbps = None
+        quick = None
         if cfg.quick_every > 0 and cfg.quick_url and start >= next_quick:
             next_quick = start + cfg.quick_every
             if start >= pause_until and not SPEEDTEST_RUNNING.is_set():
-                status, quick_mbps = run_quick_check(cfg, db)
+                status, first = run_quick_check(cfg, db)
                 if status == -1:
                     pause_until = time.time() + 3600
+                elif first is not None:
+                    quick = (first,)
+                    base.refresh(db, start)
+                    if cfg.triggers and quick_is_slow(cfg, base, first):
+                        # one slow reading is often a blip on that single connection (or
+                        # someone else using the line) - only believe it if it happens again
+                        status2, second = run_quick_check(cfg, db)
+                        quick = (first, second) if second is not None else None
+                        if second is not None and not quick_is_slow(cfg, base, second):
+                            log(f"Quick check slow ({first:.0f} Mbps) but the re-check was fine "
+                                f"({second:.0f} Mbps) - ignored")
         if cfg.triggers and cfg.speed_every > 0:
             try:
                 base.refresh(db, start)
-                reason = check_triggers(cfg, db, base, time.time(), quick_mbps)
+                reason = check_triggers(cfg, db, base, time.time(), quick)
                 if reason:
                     request_speedtest(reason)
             except Exception as e:  # noqa - never let the watcher die
@@ -1196,8 +1220,9 @@ def build_report(cfg, days, out_path, quiet=False):
          f"min {min(ul):.0f} · max {max(ul):.0f}" if ul else ""),
     ]
     if qv:
+        n_slow = sum(1 for t in s["speedtests"] if (t[11] or "").startswith("quick check"))
         cards.append(("Quick checks", f"{statistics.median(qv):.0f} Mbps",
-                      f"median of {len(qv):,} · lowest {min(qv):.0f}"))
+                      f"median of {len(qv):,} · {n_slow} confirmed slow"))
     cards_html = "".join(f'<div class="card"><div class="k">{k}</div><div class="v">{v}</div>'
                          f'<div class="s">{html.escape(sub)}</div></div>' for k, v, sub in cards)
 
@@ -1265,9 +1290,9 @@ th{{color:#666;font-weight:600}} .bad{{color:#b52a2a;word-break:break-word}} .sk
 {dns_section}
 <h2>Speed tests</h2>
 <div class="panel">{svg_line_chart(speed_series, t0, t1, "Mbps", bars=fail_bars)}
-<p class="note">Dots = full speed tests; orange dots = extra tests run because a quick check was slow,
+<p class="note">Dots = full speed tests; orange dots = extra tests run because quick checks were slow twice in a row,
 ping jumped or packets were being lost (the reason is shown in the log below). Grey line = quick checks (a small download every
-{cfg.quick_every / 60:g} min) – these read lower than full tests on fast lines, so watch for dips rather
+{cfg.quick_every / 60:g} min, timed after its first 1 MB) – a single connection, so watch for dips rather
 than the exact number. Red bars = speed test failed (the reason is in the speed test log below).</p></div>
 
 <h2>Latency &amp; packet loss</h2>
